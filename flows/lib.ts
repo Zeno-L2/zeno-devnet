@@ -7,53 +7,72 @@ import { promisify } from "node:util"
 import {
   GatewayClient,
   NotFoundError,
+  WASM_DEPLOYER,
+  decodeOutboxMessage,
   l1Caller,
+  nodeSendSource,
+  nodeSettlementSource,
   parseInterface,
   prepareDeploy,
   sha3,
   zenoSelectorV1,
   type ContractInterface,
+  type ContractMetadata,
   type ContractsProfile,
   type DecodedEvent,
+  type ReadAnswer,
   type ReceiptResult,
+  type RootChecked,
   type Tag,
   type TagName,
-  type VerificationReport,
 } from "zeno-client"
 import {
   Address,
+  EMPTY_ADDRESS,
   Hash,
   RPC_MAX_PAGE_SIZE,
+  SettlementContract,
   ZNN_ZTS,
   Zenon,
   settlement,
   type AccountBlockTemplate,
   type KeyPair,
+  type TokenStandard,
 } from "znn-typescript-sdk"
 import {
   COMPOSE_PROJECT,
+  CONFIRMATION_DEPTH,
   DOMAIN_ID,
+  FEE_EPOCH_MOMENTUMS,
   GATEWAY_URL,
+  PAUSE_COOLDOWN,
+  PILLAR_NAME,
+  RUNTIME_CONFIG,
   SOURCE_ROOT,
   WITHDRAWAL_DELAY,
-  conservationFailures,
+  awaitReceive,
+  conservationReport,
+  surplusChanges,
   connect,
   keyPair,
+  publishBlock,
   readConfiguration,
   sendAndWait,
   waitFor,
+  waitHeight,
+  type SendResult,
 } from "../src/devnet.js"
 
 export const ONE_ZNN = 100_000_000n
-export const PLASMA_LIMIT = 10_000_000n // the input gas budget of every Deposit and CallL2
+// The input gas budget of every Deposit, CallL2 and deploy.
+export const PLASMA_LIMIT = 10_000_000n
 export const ZNN_ASSET = settlement.assetIdFromZts(ZNN_ZTS)
 // The quota counts 64 bytes per leaf plus the value length (zeno-executor
 // plugins/wasm/quota.go:37-40, plugins/wasm/limits.go:94).
 export const BALANCE_LEAF_BYTES = 96n
 
-// The 23-byte version-1 ContractMetadata: u16 version 1, u8 policy
-// IMMUTABLE (0), zero owner (zeno-client src/derive.ts:58-62).
-const IMMUTABLE_METADATA = Buffer.from("0001" + "00".repeat(21), "hex")
+// An immutable contract: upgrade policy IMMUTABLE and the zero owner.
+export const IMMUTABLE_METADATA: ContractMetadata = { upgradePolicy: settlement.UpgradePolicy.IMMUTABLE, owner: EMPTY_ADDRESS }
 
 export const user = keyPair("user")
 
@@ -66,25 +85,71 @@ export interface Ctx {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+// The finding signal: Settlement or the runtime accepted an attack.
+export const ATTACK_ACCEPTED = "ATTACK ACCEPTED"
+// Settlement refused an attack with another reason than its own
+// guard's.
+export const REFUSED_ELSEWHERE = "REFUSED BY ANOTHER CHECK"
+
+// True when the error's message holds ATTACK_ACCEPTED anywhere, so
+// step()'s label prefix does not hide it.
+export function isAttackAccepted(e: unknown): boolean {
+  return message(e).includes(ATTACK_ACCEPTED)
+}
+// The node's RPC carries a batch id as a JSON number, so it reads only
+// ids that are safe integers.
+export function batchNumber(id: bigint): number {
+  const n = Number(id)
+  if (!Number.isSafeInteger(n)) throw new Error(`batch id ${id} is above ${Number.MAX_SAFE_INTEGER}, which the node's RPC cannot read`)
+  return n
+}
+
 const duration = (ms: number) => `${Math.floor(ms / 60_000)}m${Math.floor((ms % 60_000) / 1000)}s`
 
 let current: Ctx
 let conservationChecks = 0
 const trackers: Tracked[] = []
+// Settlement's surplus over what it owes, per token, at the flow's
+// start, when the flow holds it fixed.
+let fixedSurplus: { start?: Map<string, bigint> } | undefined
 
 async function conservation(after: string): Promise<void> {
-  const failures = await conservationFailures(current.zenon)
+  const { failures, surplus } = await conservationReport(current.zenon)
+  if (fixedSurplus !== undefined && surplus !== undefined) {
+    if (fixedSurplus.start === undefined) fixedSurplus.start = surplus
+    else failures.push(...surplusChanges(fixedSurplus.start, surplus))
+  }
   if (failures.length > 0) throw new Error(`conservation after ${after}: ${failures.join("; ")}`)
   conservationChecks++
 }
 
-export function flow(name: string, body: (ctx: Ctx) => Promise<void>): void {
+// Settlement never removes an executor-set member, so after
+// flow:round-robin pillar dev2's member rotates domain 1's primary for
+// good. Every flow but that one refuses to start then.
+// fixedSurplus: every check after the first also requires Settlement's
+// balance less what it owes to stay unchanged per token, so a payout
+// the counters do not record fails even inside an existing surplus.
+export function flow(
+  name: string,
+  body: (ctx: Ctx) => Promise<void>,
+  options: { secondPillar?: boolean; fixedSurplus?: boolean } = {},
+): void {
   const start = Date.now()
+  if (options.fixedSurplus) fixedSurplus = {}
   const main = async () => {
     const zenon = await connect()
     const config = await readConfiguration(zenon)
     if (config.missing.length > 0 || config.conflicts.length > 0) {
       throw new Error(`${[...config.conflicts, ...config.missing.map((m) => `missing ${m}`)].join("; ")}; run scripts/devnet.sh config`)
+    }
+    if (!options.secondPillar) {
+      const [other] = otherPillars((await zenon.embedded.settlement.getExecutorSet()).list)
+      if (other !== undefined) {
+        throw new Error(
+          `pillar ${other} has an executor-set member, which Settlement never removes, so domain ${DOMAIN_ID}'s primary rotates; flow:round-robin registers it; run scripts/devnet.sh wipe, then up`,
+        )
+      }
     }
     const replacement = await docker(
       "ps",
@@ -97,10 +162,10 @@ export function flow(name: string, body: (ctx: Ctx) => Promise<void>): void {
     if (replacement !== "") throw new Error("executor-b is running; run scripts/devnet.sh config")
     const executor = await runningExecutor()
     const gateway = await GatewayClient.connect(GATEWAY_URL, {
-      batches: (d, b) => zenon.embedded.settlement.getBatch(d, b),
-      sends: (hash) => zenon.ledger.getAccountBlockByHash(hash),
+      settlement: nodeSettlementSource(zenon.ledger),
+      sends: nodeSendSource(zenon.ledger),
     })
-    const head = await gateway.getHead(DOMAIN_ID)
+    const head = (await gateway.getHead(DOMAIN_ID)).unverified
     if (head.status !== "OK") throw new Error(`gateway domain ${DOMAIN_ID} status is ${head.status}; run scripts/devnet.sh config`)
     current = { zenon, gateway, contracts: await gateway.contracts(DOMAIN_ID), executor }
     await conservation("start")
@@ -113,7 +178,18 @@ export function flow(name: string, body: (ctx: Ctx) => Promise<void>): void {
       console.log(`PASS ${name} in ${duration(Date.now() - start)}`)
       process.exit(0)
     },
-    (e) => {
+    async (e) => {
+      // An accepted attack stops the executor first, so it cannot relay
+      // or release what Settlement accepted, and leaves the devnet as
+      // it is for diagnosis.
+      if (isAttackAccepted(e) && current !== undefined) {
+        try {
+          await docker("stop", current.executor)
+          console.log(`FAIL ${ATTACK_ACCEPTED}: executor container ${current.executor} stopped; the devnet is left as it is`)
+        } catch (stop) {
+          console.log(`FAIL ${ATTACK_ACCEPTED}: stopping executor container ${current.executor} failed: ${message(stop)}`)
+        }
+      }
       console.log(`FAIL ${message(e)}`)
       console.log(`FAIL ${name} after ${duration(Date.now() - start)}`)
       process.exit(1)
@@ -133,16 +209,81 @@ export async function step<T>(label: string, fn: () => Promise<T>): Promise<T> {
   return value
 }
 
-export async function send(
-  kp: KeyPair,
-  tx: AccountBlockTemplate,
-  want: boolean | "either" = true,
-): Promise<{ hash: Hash; receiveHeight: number; accepted: boolean }> {
-  const result = await sendAndWait(kp, tx)
+export async function send(kp: KeyPair, tx: AccountBlockTemplate, want: boolean | "either" = true): Promise<SendResult> {
+  return expectAccepted(await sendAndWait(kp, tx), want)
+}
+
+function expectAccepted(result: SendResult, want: boolean | "either"): SendResult {
   if (want === true && !result.accepted) throw new Error(`Settlement rejected send ${result.hash}`)
   if (want === false && result.accepted) throw new Error(`Settlement accepted send ${result.hash}, want a rejection`)
   return result
 }
+
+// Sends two blocks from different accounts so that Settlement receives
+// the first before the second, without waiting for the first's
+// receive. Settlement receives sends in the order momentums confirm
+// them, so the second is published once the first is in a momentum.
+// Both must be accepted.
+export async function sendInOrder(
+  first: readonly [KeyPair, AccountBlockTemplate],
+  second: readonly [KeyPair, AccountBlockTemplate],
+): Promise<[SendResult, SendResult]> {
+  const zenon = Zenon.getInstance()
+  const hash = await publishBlock(...first)
+  await waitFor(`the send ${hash.toString()} to be in a momentum`, 300_000, async () =>
+    (await zenon.ledger.getAccountBlockByHash(hash))?.confirmationDetail ? true : undefined,
+  )
+  const later = sendAndWait(...second)
+  // Without a caller waiting yet, a rejection must not raise
+  // unhandledRejection.
+  later.catch(() => {})
+  const a = expectAccepted(await awaitReceive(hash), true)
+  return [a, expectAccepted(await later, true)]
+}
+
+// The hashes of the unreceived sends, from the given address and in the
+// given token, in the order the node lists them. A send's tokens reach
+// the recipient's balance only once the recipient receives it.
+export function unreceivedFrom(
+  blocks: readonly Pick<AccountBlockTemplate, "hash" | "address" | "tokenStandard">[],
+  from: Address,
+  zts: TokenStandard,
+): Hash[] {
+  return blocks
+    .filter((b) => b.address.toString() === from.toString() && b.tokenStandard.toString() === zts.toString())
+    .map((b) => b.hash)
+}
+
+// The SubmitBatch sends on the account chain above the height: how many
+// Settlement accepted, and how many have no receive in a momentum yet.
+export async function submitsAbove(
+  ctx: Ctx,
+  address: Address,
+  above: number,
+): Promise<{ sent: number; accepted: number; unreceived: number }> {
+  let sent = 0
+  let accepted = 0
+  let unreceived = 0
+  for (let height = above + 1; ; ) {
+    const { list } = await ctx.zenon.ledger.getAccountBlocksByHeight(address, height, RPC_MAX_PAGE_SIZE)
+    for (const block of list) {
+      if (!Buffer.from(block.data).subarray(0, 4).equals(SUBMIT_BATCH)) continue
+      sent++
+      const paired = block.pairedAccountBlock
+      const receive = paired === undefined ? null : await ctx.zenon.ledger.getAccountBlockByHash(paired.hash)
+      if (receive === null) {
+        unreceived++
+        continue
+      }
+      const data = Buffer.from(receive.data)
+      if (data.length === 8 && data.readBigUInt64BE() === 1n) accepted++
+    }
+    if (list.length < RPC_MAX_PAGE_SIZE) return { sent, accepted, unreceived }
+    height += list.length
+  }
+}
+
+const SUBMIT_BATCH = Buffer.from(SettlementContract.abi.getSighash("SubmitBatch").slice(2), "hex")
 
 export function expectStatus(r: ReceiptResult, status: string): void {
   assert.equal(r.receipt.status, status, `receipt status of ${r.sendHash}`)
@@ -172,12 +313,18 @@ export async function docker(...args: string[]): Promise<string> {
 // Compose places environment secrets when it starts a container, so a
 // container that holds a secret must start through Compose, not docker.
 export async function compose(...args: string[]): Promise<string> {
-  const seed = (name: "executor" | "executorB") => keyPair(name).getPrivateKey().toString("hex").slice(0, 64)
+  const seed = (name: "executor" | "executorB" | "executorDev2") => keyPair(name).getPrivateKey().toString("hex").slice(0, 64)
   const file = fileURLToPath(new URL("../docker-compose.yml", import.meta.url))
   try {
     const { stdout } = await execFileAsync("docker", ["compose", "-p", COMPOSE_PROJECT, "-f", file, "--profile", "replacement", ...args], {
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, ZENO_DEVNET_SRC: SOURCE_ROOT, EXECUTOR_KEY: seed("executor"), EXECUTOR_B_KEY: seed("executorB") },
+      env: {
+        ...process.env,
+        ZENO_DEVNET_SRC: SOURCE_ROOT,
+        EXECUTOR_KEY: seed("executor"),
+        EXECUTOR_B_KEY: seed("executorB"),
+        EXECUTOR_DEV2_KEY: seed("executorDev2"),
+      },
     })
     return stdout.trim()
   } catch (e) {
@@ -196,11 +343,18 @@ export interface SupervisorLog {
   runs: WorkerRun[]
 }
 
-export async function supervisorLog(id: string): Promise<SupervisorLog> {
+// A container's stderr since its start. The executor's supervisor and
+// its gateway log there, and the supervisor relays each worker's
+// stderr into its own.
+export async function containerLog(id: string): Promise<string> {
   const startedAt = await docker("inspect", "-f", "{{.State.StartedAt}}", id)
-  const { stderr } = await execDocker(["logs", "--since", startedAt, id])
+  return (await execDocker(["logs", "--since", startedAt, id])).stderr
+}
+
+export async function supervisorLog(id: string): Promise<SupervisorLog> {
+  const stderr = await containerLog(id)
   const started = new RegExp(`supervisor: domain ${DOMAIN_ID} worker started: (pid (\\d+), uid \\d+, limits (?:on|off))$`)
-  const ended = new RegExp(`supervisor: domain ${DOMAIN_ID} (worker ended \\(.*\\); restarting in .*|HALTED: .*|CONFIG_ERROR: .*)$`)
+  const ended = new RegExp(`supervisor: domain ${DOMAIN_ID} (attempt ended \\(.*\\); restarting in .*|HALTED: .*|CONFIG_ERROR: .*)$`)
   const log: SupervisorLog = { enforcement: undefined, runs: [] }
   for (const line of stderr.split("\n")) {
     const enforcement = /supervisor: enforcement: (.*)$/.exec(line)
@@ -213,6 +367,34 @@ export async function supervisorLog(id: string): Promise<SupervisorLog> {
   return log
 }
 
+// The executor container's start time and its worker run count.
+export interface ExecutorMark {
+  startedAt: string
+  runs: number
+}
+
+export async function executorMark(id: string): Promise<ExecutorMark> {
+  const startedAt = await docker("inspect", "-f", "{{.State.StartedAt}}", id)
+  return { startedAt, runs: (await supervisorLog(id)).runs.length }
+}
+
+// Fails when the container restarted, a worker attempt ended or a
+// worker started, or the supervisor logged HALTED since the mark. A
+// worker waiting in restart backoff reads as ended.
+export async function assertNoRestart(id: string, mark: ExecutorMark, label: string): Promise<void> {
+  const startedAt = await docker("inspect", "-f", "{{.State.StartedAt}}", id)
+  if (startedAt !== mark.startedAt) {
+    throw new Error(`${label}: the executor container restarted at ${startedAt}, marked at ${mark.startedAt}`)
+  }
+  const { runs } = await supervisorLog(id)
+  if (runs.length !== mark.runs) {
+    throw new Error(`${label}: worker runs since the mark: ${runs.length - mark.runs}, want 0`)
+  }
+  const last = runs.at(-1)
+  if (last === undefined) throw new Error(`${label}: no worker ran in the executor container; check docker logs ${id}`)
+  if (last.ended !== undefined) throw new Error(`${label}: the worker ended: ${last.ended}; check docker logs ${id}`)
+}
+
 export async function startExecutor(id: string): Promise<void> {
   await docker("start", id)
   const log = await waitFor("the executor worker to start", 120_000, async () => {
@@ -223,8 +405,8 @@ export async function startExecutor(id: string): Promise<void> {
       `the executor container started no worker within 120 s; check docker logs ${id} for a "supervisor: domain ${DOMAIN_ID} HALTED" line, then run scripts/devnet.sh config`,
     )
   })
-  if (log.enforcement !== "limits on, uids on") {
-    throw new Error(`executor enforcement is "${log.enforcement}", want limits on, uids on; check docker logs ${id}`)
+  if (log.enforcement !== "limits on, uids on, netns on") {
+    throw new Error(`executor enforcement is "${log.enforcement}", want limits on, uids on, netns on; check docker logs ${id}`)
   }
   const run = log.runs[log.runs.length - 1]
   if (!run.started.endsWith("limits on")) throw new Error(`executor worker started with "${run.started}", want limits on`)
@@ -271,6 +453,8 @@ export async function executorDown<T>(id: string, how: "stop" | "kill", body: ()
   } catch (error) {
     failure = { error }
   }
+  // After an accepted attack the executor stays stopped.
+  if (failure !== undefined && isAttackAccepted(failure.error)) throw failure.error
   try {
     await startExecutor(id)
   } catch (e) {
@@ -278,6 +462,190 @@ export async function executorDown<T>(id: string, how: "stop" | "kill", body: ()
   }
   if (failure !== undefined) throw failure.error
   return value as T
+}
+
+export const UPDATE_INTERVAL = 30 // the devnet build's UpdateMinNumMomentums
+export const DRAIN_MOMENTA = FEE_EPOCH_MOMENTUMS + 4 * (UPDATE_INTERVAL + 5)
+export const MOMENTUM_MS = 10_000
+
+// Waits until the fee epoch queue is empty.
+export async function drain(ctx: Ctx): Promise<void> {
+  let epoch: number | undefined
+  await waitFor("the fee epoch queue to drain", DRAIN_MOMENTA * MOMENTUM_MS + 120_000, async () => {
+    const head = (await ctx.zenon.embedded.settlement.getFeeInfo()).pendingEpochHead
+    epoch = head?.epoch
+    return head === null ? true : undefined
+  }).catch((e) => {
+    throw new Error(
+      `fee epoch ${epoch} did not settle within ${DRAIN_MOMENTA} momenta; check the node runs the devnet build (FeeEpochMomentums 60) and that the pillars send Settlement Update; ${message(e)}`,
+    )
+  })
+}
+
+export async function quiesced(ctx: Ctx): Promise<boolean> {
+  const info = await ctx.zenon.embedded.settlement.getDomainInfo(DOMAIN_ID)
+  return info !== null && info.inputCursor !== null && info.inputCursor.consumedInputCount === info.receivedInputCount
+}
+
+export async function quiesce(ctx: Ctx, timeoutMs: number): Promise<void> {
+  await waitFor(`domain ${DOMAIN_ID} to consume every input Settlement received`, timeoutMs, async () =>
+    (await quiesced(ctx)) ? true : undefined,
+  )
+}
+
+// Waits until the gateway serves Settlement's latest batch. It fails when
+// the supervisor halts, the gateway turns INCONSISTENT, or the gateway's
+// latest batch id stops rising for stallMs.
+export async function caughtUp(ctx: Ctx, gateway: GatewayClient, id: string, label: string, stallMs: number): Promise<void> {
+  let best: bigint | undefined
+  let since = Date.now()
+  const result = await waitFor<{ ended?: string; batchId?: number }>(`${label} to catch up`, Number.POSITIVE_INFINITY, async () => {
+    if (Date.now() - since >= stallMs) {
+      return { ended: `the gateway's latest batch stayed at ${best ?? -1} for ${stallMs / 60_000} minutes` }
+    }
+    const runs = (await supervisorLog(id)).runs
+    const ended = runs.length > 0 ? runs[runs.length - 1].ended : undefined
+    if (ended !== undefined && (ended.startsWith("HALTED") || ended.startsWith("CONFIG_ERROR"))) return { ended }
+    const head = (await gateway.getHead(DOMAIN_ID)).unverified
+    if (head.status === "INCONSISTENT") return { ended: `gateway INCONSISTENT at batch ${head.inconsistentAt}` }
+    const latest = head.latest?.batchId ?? -1n
+    if (best === undefined || latest > best) {
+      best = latest
+      since = Date.now()
+    }
+    const nextBatchId = (await ctx.zenon.embedded.settlement.getDomainInfo(DOMAIN_ID))?.inputCursor?.nextBatchId
+    if (nextBatchId === undefined) return undefined
+    if (head.status === "OK" && (nextBatchId === 0 || latest === BigInt(nextBatchId) - 1n)) return { batchId: nextBatchId - 1 }
+    return undefined
+  })
+  if (result.ended !== undefined) throw new Error(`${label} stopped catching up: ${result.ended}; check docker logs ${id}`)
+  console.log(`ok ${label} at Settlement's batch ${result.batchId}`)
+}
+
+// One executor-set member, as getExecutorSet reports it.
+export interface Member {
+  pillarName: string
+  status: number
+  timedOut: boolean
+  timedOutEpoch: number
+}
+
+const isActive = (m: Member) => m.status === settlement.ExecutorStatus.ACTIVE
+
+// primary(domainId, epoch) as go-zenon computes it: the ACTIVE members
+// not timed out at the epoch, or every ACTIVE one when all are, in the
+// set's storage order, which is by pillar name. A mark at epoch M
+// holds through M + 1. Settlement also requires the member's pillar
+// to be active; the devnet's three genesis pillars always are.
+export function proposerPrimary(members: Member[], domainId: number, epoch: number): string | undefined {
+  const active = members.filter(isActive).sort((a, b) => (a.pillarName < b.pillarName ? -1 : a.pillarName > b.pillarName ? 1 : 0))
+  const eligible = active.filter((m) => !(m.timedOut && epoch <= m.timedOutEpoch + 1))
+  const pool = eligible.length > 0 ? eligible : active
+  return pool.length === 0 ? undefined : pool[(epoch + domainId) % pool.length].pillarName
+}
+
+// The pillars other than dev1 with an ACTIVE executor-set member.
+export function otherPillars(members: Member[]): string[] {
+  return members.filter((m) => isActive(m) && m.pillarName !== PILLAR_NAME).map((m) => m.pillarName)
+}
+
+// Waits for a frontier height at most maxOffset momentums into its fee
+// epoch whose primary is want, or any primary when want is undefined.
+export async function waitRound(
+  ctx: Ctx,
+  maxOffset: number,
+  want?: string,
+): Promise<{ epoch: number; height: number; primary: string }> {
+  const what = `a frontier at most ${maxOffset} momentums into a fee epoch${want === undefined ? "" : ` with ${want} the primary`}`
+  return waitFor(what, 3 * FEE_EPOCH_MOMENTUMS * 10_000 + 120_000, async () => {
+    const height = (await ctx.zenon.ledger.getFrontierMomentum()).height
+    if (height % FEE_EPOCH_MOMENTUMS > maxOffset) return undefined
+    const epoch = Math.floor(height / FEE_EPOCH_MOMENTUMS)
+    const primary = proposerPrimary((await ctx.zenon.embedded.settlement.getExecutorSet()).list, DOMAIN_ID, epoch)
+    if (primary === undefined || (want !== undefined && primary !== want)) return undefined
+    return { epoch, height, primary }
+  })
+}
+
+// Lifts a submit pause the caller set, global or domain 1's, while it
+// is in force. unsure: a pause send of the caller's failed, so its
+// receive may still land; the lift is then sent whatever the state
+// reads, the admin's account chain orders it after that send, and
+// Settlement may refuse it. Returns whether it sent a lift.
+export async function liftSubmitPause(ctx: Ctx, admin: KeyPair, global: boolean, unsure: boolean): Promise<boolean> {
+  const api = ctx.zenon.embedded.settlement
+  const paused = async () => {
+    const state = await api.getPauseState()
+    const scope = global ? state.global : state.domains.find((d) => d.domainId === DOMAIN_ID)
+    return scope?.submitPaused ?? false
+  }
+  const inForce = await paused()
+  if (!inForce && !unsure) return false
+  const tx = api.pause(global ? 0 : DOMAIN_ID, global, settlement.PauseScope.PAUSE_SUBMIT, false)
+  await send(admin, tx, unsure ? "either" : true)
+  const name = global ? "global" : "domain"
+  if (await paused()) throw new Error(`the ${name} submit pause is still in force after the lift`)
+  console.log(`ok cleanup: ${name} submit pause lifted`)
+  return true
+}
+
+export type PauseScopeName = "submit" | "relay"
+// One scope of a pause state, as getPauseState reports it.
+export interface ScopeState {
+  paused: boolean
+  endHeight: number
+}
+
+// The lowest height at which Settlement accepts a set of a scope that
+// these states cover, or null while one of them is in force.
+// Settlement refuses a set from a state's end height until
+// PAUSE_COOLDOWN momentums later. The end height is the lift height, or
+// the set height plus the maximum pause duration for a pause that
+// lapsed, and 0 for a scope never set.
+export function pauseSettableAt(covering: ScopeState[]): number | null {
+  let at = 0
+  for (const state of covering) {
+    if (state.paused) return null
+    if (state.endHeight !== 0) at = Math.max(at, state.endHeight + PAUSE_COOLDOWN)
+  }
+  return at
+}
+
+// Waits until a block received at the height lies the confirmation
+// depth behind the frontier, where an executor that decides from a
+// confirmed height sees it. Returns that frontier height.
+export async function waitConfirmed(height: number): Promise<number> {
+  const at = height + CONFIRMATION_DEPTH
+  await waitHeight(at)
+  return at
+}
+
+// Runs the sends an executor hold makes, then waits until the frontier
+// they ended at is confirmed. The executor reads only confirmed
+// momenta and builds a batch from the inputs it can read, so restarted
+// after this it sees every held input at once.
+export async function confirmHeld<T>(body: () => Promise<T>): Promise<T> {
+  const value = await body()
+  await waitConfirmed((await Zenon.getInstance().ledger.getFrontierMomentum()).height)
+  return value
+}
+
+// Waits until Settlement accepts a set of the scope: global covers the
+// global state only, a domain set also domain 1's.
+export async function waitPauseSettable(ctx: Ctx, global: boolean, scope: PauseScopeName): Promise<void> {
+  const state = await ctx.zenon.embedded.settlement.getPauseState()
+  const of = (s: { submitPaused: boolean; relayPaused: boolean; submitEndHeight: number; relayEndHeight: number }): ScopeState =>
+    scope === "submit" ? { paused: s.submitPaused, endHeight: s.submitEndHeight } : { paused: s.relayPaused, endHeight: s.relayEndHeight }
+  const covering: ScopeState[] = []
+  if (state.global !== null) covering.push(of(state.global))
+  const domain = state.domains.find((d) => d.domainId === DOMAIN_ID)
+  if (!global && domain !== undefined) covering.push(of(domain))
+  const at = pauseSettableAt(covering)
+  if (at === null) throw new Error(`the ${scope} pause is already in force`)
+  if (at > (await ctx.zenon.ledger.getFrontierMomentum()).height) {
+    console.log(`ok waiting out the ${scope} pause cooldown until momentum ${at}`)
+    await waitHeight(at)
+  }
 }
 
 export interface Tracked {
@@ -299,7 +667,7 @@ export function track(ctx: Ctx, label: string, sendHash: Hash, expect: (r: Recei
     return { promise, resolve, reject }
   })
 
-  const check = async (r: ReceiptResult, seenAtLatest: number | undefined): Promise<void> => {
+  const check = async (r: ReceiptResult, seenAtLatest: bigint | undefined): Promise<void> => {
     if (r.tag === "pending") assert.equal(r.verified, false, `${label} receipt at pending is verified`)
     else assert.equal(r.verified, true, `${label} receipt at ${r.tag} is not verified`)
     try {
@@ -310,7 +678,7 @@ export function track(ctx: Ctx, label: string, sendHash: Hash, expect: (r: Recei
     if (r.tag === "finalized") assert.equal(r.batchId, seenAtLatest, `${label} batch id changed between latest and finalized`)
     if (r.tag !== "pending") {
       const where = `${label} receipt at ${r.tag}: batch ${r.batchId}`
-      const entry = await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, r.batchId)
+      const entry = await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, batchNumber(r.batchId))
       assert.ok(entry !== null, `${where} has no Settlement entry`)
       const daHash = entry.daHash.toString()
       const hexBundle: unknown = (await ctx.gateway.getBundle(daHash)).bundle
@@ -323,12 +691,12 @@ export function track(ctx: Ctx, label: string, sendHash: Hash, expect: (r: Recei
 
   const poll = async () => {
     let seen = -1
-    let latestBatch: number | undefined
+    let latestBatch: bigint | undefined
     try {
       for (;;) {
         let r: ReceiptResult | undefined
         try {
-          r = await ctx.gateway.getReceipt(sendHash.toString())
+          r = (await ctx.gateway.getReceipt(sendHash.toString())).unverified
         } catch (e) {
           if (!(e instanceof NotFoundError)) throw e
         }
@@ -375,14 +743,22 @@ export function track(ctx: Ctx, label: string, sendHash: Hash, expect: (r: Recei
   return tracked
 }
 
-export function depositTo(ctx: Ctx, label: string, contractId: Hash, amount: bigint, expect: (r: ReceiptResult) => void): Promise<Tracked> {
+export function depositTo(
+  ctx: Ctx,
+  label: string,
+  contractId: Hash,
+  amount: bigint,
+  expect: (r: ReceiptResult) => void,
+  token: TokenStandard = ZNN_ZTS,
+): Promise<Tracked> {
   return step(label, async () => {
-    const tx = ctx.zenon.embedded.settlement.deposit(DOMAIN_ID, contractId, PLASMA_LIMIT, ZNN_ZTS, amount)
+    const tx = ctx.zenon.embedded.settlement.deposit(DOMAIN_ID, contractId, PLASMA_LIMIT, token, amount)
     return track(ctx, label, (await send(user, tx)).hash, expect)
   })
 }
 
 export type Variant = "vault" | "vault-testhook"
+export type Artifact = Variant | "counter" | "counter-v2"
 export interface Vault {
   iface: ContractInterface
   codeHash: string
@@ -390,102 +766,141 @@ export interface Vault {
   deployFee: bigint // the ZNN the finalize send attaches
 }
 
-export async function deployVault(ctx: Ctx, variant: Variant): Promise<Vault> {
-  const settlementApi = ctx.zenon.embedded.settlement
-  const dir = path.join(SOURCE_ROOT, "zeno/zeno-contract-sdk-rs/examples/vault/artifacts")
+// Reads a contract build from zeno-contract-sdk-rs's examples and
+// checks its module against the hash file beside it.
+export async function loadArtifact(name: Artifact): Promise<{ module: Buffer; iface: ContractInterface; codeHash: string }> {
+  const example = name.startsWith("counter") ? "counter" : "vault"
+  const dir = path.join(SOURCE_ROOT, `zeno/zeno-contract-sdk-rs/examples/${example}/artifacts`)
   const read = (suffix: string) =>
-    readFile(path.join(dir, `${variant}.${suffix}`)).catch(() => {
-      throw new Error(`vault artifacts not found at ${dir}; run scripts/devnet.sh up first`)
+    readFile(path.join(dir, `${name}.${suffix}`)).catch(() => {
+      throw new Error(`${example} artifacts not found at ${dir}; run scripts/devnet.sh up first`)
     })
-  const prices = await settlementApi.getPeripheryConfig()
-  if (prices === null) throw new Error("periphery prices not set; run scripts/devnet.sh config")
-
   const module = await read("wasm")
   const hashes = JSON.parse((await read("hashes.json")).toString())
   const iface = parseInterface(JSON.parse((await read("interface.json")).toString()))
   const codeHash = Buffer.from(sha3(module)).toString("hex")
-  assert.equal(codeHash, hashes.code_hash, `${variant} module hash differs from ${variant}.hashes.json`)
-  await step(`${variant} artifacts verified (code hash ${codeHash})`, async () => {
-    prepareDeploy(module, iface, { interfaceEncodings: ctx.contracts.interfaceEncodings })
-  })
+  assert.equal(codeHash, hashes.code_hash, `${name} module hash differs from ${name}.hashes.json`)
+  return { module, iface, codeHash }
+}
 
-  const plan = settlement.planDeploy(module, IMMUTABLE_METADATA, { znnPerByteOfBytecode: prices.znnPerByteOfBytecode }, 0)
+// Stages payload as a chunked input to WASM_DEPLOYER from user and
+// sends the finalize, which is the domain's input. A live record of
+// the same payload resumes. Returns the finalize's send hash and fee.
+export async function stageChunked(ctx: Ctx, label: string, payload: Uint8Array): Promise<{ hash: Hash; fee: bigint }> {
+  const settlementApi = ctx.zenon.embedded.settlement
+  const prices = await settlementApi.getPeripheryConfig()
+  if (prices === null) throw new Error("periphery prices not set; run scripts/devnet.sh config")
+
+  const plan = settlement.planChunkedInput(payload, { znnPerByteOfPayload: prices.znnPerByteOfPayload }, 0)
   const live = async () => {
-    const record = await settlementApi.getDeployRecord(DOMAIN_ID, user.address, plan.codeHash)
+    const record = await settlementApi.getChunkedInputRecord(DOMAIN_ID, user.address, plan.payloadHash)
     return record !== null && !record.isExpired ? record : null
   }
   const resuming = (await live()) !== null
 
-  await step(`${variant} deploy started`, async () => {
+  // The start and the chunks only stage the payload on Settlement; the
+  // finalize is the domain's input, so only it has a receipt.
+  await step(`${label} started`, async () => {
     if (resuming) {
-      console.log(`ok resuming the live deploy record for ${plan.codeHash}`)
+      console.log(`ok resuming the live chunked-input record for ${plan.payloadHash}`)
       return
     }
-    const { hash } = await send(
+    await send(
       user,
-      settlementApi.deployContractStart(DOMAIN_ID, plan.codeHash, plan.metadataHash, plan.totalSize, plan.chunkCount, IMMUTABLE_METADATA),
+      settlementApi.chunkedInputStart(DOMAIN_ID, WASM_DEPLOYER, PLASMA_LIMIT, plan.payloadHash, plan.totalSize, plan.chunkCount),
     )
-    track(ctx, "deploy start", hash, (r) => expectStatus(r, "SUCCESS"))
   })
 
-  await step(`${variant} sent ${plan.chunkCount} chunks`, async () => {
+  await step(`${label} sent ${plan.chunkCount} chunks`, async () => {
     for (const chunk of plan.chunks) {
-      const { hash, accepted } = await send(
+      await send(
         user,
-        settlementApi.deployContractChunk(DOMAIN_ID, plan.codeHash, chunk.index, chunk.chunkHash, chunk.data),
+        settlementApi.chunkedInputChunk(DOMAIN_ID, plan.payloadHash, chunk.index, chunk.chunkHash, chunk.data),
         resuming ? "either" : true,
       )
-      if (accepted) track(ctx, `deploy chunk ${chunk.index}`, hash, (r) => expectStatus(r, "SUCCESS"))
     }
   })
 
   await step(`all ${plan.chunkCount} chunks held by Settlement`, async () => {
     const record = await live()
-    assert.ok(record !== null, "no live deploy record")
+    assert.ok(record !== null, "no live chunked-input record")
     assert.equal(record.receivedCount, plan.chunkCount, "chunks held by Settlement")
   })
 
-  const { hash } = await step(`${variant} finalize sent`, () =>
-    send(user, settlementApi.deployContractFinalize(DOMAIN_ID, plan.codeHash, plan.fee)),
+  const { hash } = await step(`${label} finalize sent`, () =>
+    send(user, settlementApi.chunkedInputFinalize(DOMAIN_ID, plan.payloadHash, plan.fee)),
   )
-  const finalize = track(ctx, "deploy finalize", hash, (r) => {
+  await step(`${label} chunked-input record cleared`, async () => {
+    assert.equal(
+      await settlementApi.getChunkedInputRecord(DOMAIN_ID, user.address, plan.payloadHash),
+      null,
+      "chunked-input record after finalize",
+    )
+  })
+  return { hash, fee: plan.fee }
+}
+
+// Stages a DEPLOY payload and tracks its finalize to SUCCESS.
+export async function deployPayload(ctx: Ctx, label: string, payload: Uint8Array): Promise<{ contractId: Hash; fee: bigint }> {
+  const { hash, fee } = await stageChunked(ctx, label, payload)
+  const finalize = track(ctx, `${label} finalize`, hash, (r) => {
     expectStatus(r, "SUCCESS")
     assert.notEqual(r.receipt.contractId, "00".repeat(32), "deploy contractId")
   })
   const contractId = Hash.parse((await finalize.at("pending")).receipt.contractId)
-  await step(`deployed ${variant} as ${contractId}`, async () => {
-    assert.equal(await settlementApi.getDeployRecord(DOMAIN_ID, user.address, plan.codeHash), null, "deploy record after finalize")
-  })
-  return { iface, codeHash, contractId, deployFee: plan.fee }
+  await step(`deployed ${label} as ${contractId}`, async () => {})
+  return { contractId, fee }
 }
 
-export async function buyStorage(ctx: Ctx, vault: Vault, bytes: bigint): Promise<Tracked> {
+export async function deployContract(ctx: Ctx, name: Artifact, metadata: ContractMetadata): Promise<Vault> {
+  const { module, iface, codeHash } = await loadArtifact(name)
+  // The DEPLOY payload to WASM_DEPLOYER, after the interface and size
+  // checks.
+  const payload = await step(`${name} artifacts verified (code hash ${codeHash})`, async () =>
+    prepareDeploy(module, metadata, iface, {
+      interfaceEncodings: ctx.contracts.interfaceEncodings,
+      maxChunkedPayload: RUNTIME_CONFIG.maxChunkedPayload,
+    }),
+  )
+  const { contractId, fee } = await deployPayload(ctx, name, payload)
+  return { iface, codeHash, contractId, deployFee: fee }
+}
+
+export function deployVault(ctx: Ctx, variant: Variant): Promise<Vault> {
+  return deployContract(ctx, variant, IMMUTABLE_METADATA)
+}
+
+export async function buyStorage(ctx: Ctx, target: { contractId: Hash }, bytes: bigint): Promise<Tracked> {
   const api = ctx.zenon.embedded.settlement
   return step(`buy ${bytes} bytes of storage`, async () => {
     const prices = await api.getPeripheryConfig()
     if (prices === null) throw new Error("periphery prices not set; run scripts/devnet.sh config")
-    const { hash } = await send(user, api.buyStorage(DOMAIN_ID, vault.contractId, bytes, bytes * prices.znnPerByteOfState))
+    const { hash } = await send(user, api.buyStorage(DOMAIN_ID, target.contractId, bytes, bytes * prices.znnPerByteOfState))
     return track(ctx, `buy ${bytes} bytes`, hash, (r) => {
       expectStatus(r, "SUCCESS")
-      assert.equal(r.receipt.contractId, vault.contractId.toString(), "buyStorage contractId")
+      assert.equal(r.receipt.contractId, target.contractId.toString(), "buyStorage contractId")
     })
   })
 }
 
-export async function balanceAt(ctx: Ctx, vault: Vault, account: Address, tag: Tag): Promise<bigint | null> {
-  const key = zenoSelectorV1.storageKey(vault.iface, "balances", [l1Caller(account).getBytes(), ZNN_ASSET.getBytes()])
-  const read = await ctx.contracts.storage(vault.contractId.toString(), Buffer.from(key).toString("hex"), tag)
-  verified(read, 1)
-  if (!read.result.present || read.result.value === null) return null
-  return zenoSelectorV1.decodeStorageValue(vault.iface, "balances", Buffer.from(read.result.value, "hex")) as bigint
+export async function balanceAt(ctx: Ctx, vault: Vault, account: Address, tag: Tag, asset: Hash = ZNN_ASSET): Promise<bigint | null> {
+  const key = zenoSelectorV1.storageKey(vault.iface, "balances", [l1Caller(account).getBytes(), asset.getBytes()])
+  const read = verified(await ctx.contracts.storage(vault.contractId.toString(), Buffer.from(key).toString("hex"), tag), 1)
+  if (!read.present || read.value === null) return null
+  return zenoSelectorV1.decodeStorageValue(vault.iface, "balances", Buffer.from(read.value, "hex")) as bigint
 }
 
-export function verified(read: { check: VerificationReport }, proofs: number): void {
+// Returns the result of a read proven against the root Settlement
+// accepted, with the given number of proofs.
+export function verified<T>(read: RootChecked<ReadAnswer<T>>, proofs: number): T {
   const { check } = read
   assert.ok(
     check.proofs === proofs && check.pathsChecked && check.rootChecked,
     `read not verified: proofs ${check.proofs} (want ${proofs}), pathsChecked ${check.pathsChecked}, rootChecked ${check.rootChecked}`,
   )
+  if ("unverified" in read) throw new Error("read not verified: the answer is the gateway's")
+  assert.ok(read.result !== null, `the ${read.view} view carries no proven result`)
+  return read.result
 }
 
 export function events(iface: ContractInterface, r: ReceiptResult): DecodedEvent[] {
@@ -496,11 +911,16 @@ export function events(iface: ContractInterface, r: ReceiptResult): DecodedEvent
   })
 }
 
-export function expectDeposited(vault: Vault, r: ReceiptResult, amount: bigint): void {
+export function expectDeposited(vault: Vault, r: ReceiptResult, amount: bigint, asset: Hash = ZNN_ASSET): void {
   expectStatus(r, "SUCCESS")
   const [event, ...rest] = events(vault.iface, r)
   assert.ok(event !== undefined && rest.length === 0 && event.name === "Deposited", "receipt holds exactly one Deposited event")
   assert.equal(event.fields.amount, amount, "Deposited amount")
+  // A vault interface that types the field bytes32 decodes it as bytes,
+  // one that types it assetId as hex.
+  const eventAsset = event.fields.asset
+  const assetHex = eventAsset instanceof Uint8Array ? Buffer.from(eventAsset).toString("hex") : eventAsset
+  assert.equal(assetHex, asset.toString(), "Deposited asset")
   assert.equal(event.fields.account, l1Caller(user.address).toString(), "Deposited account")
 }
 
@@ -526,20 +946,23 @@ export async function withdrawalState(ctx: Ctx, outboxId: string): Promise<Withd
   }
 }
 
-export async function relayTemplate(ctx: Ctx, outboxId: string): Promise<{ tx: AccountBlockTemplate; batchId: number }> {
+export async function relayTemplate(ctx: Ctx, outboxId: string): Promise<{ tx: AccountBlockTemplate; batchId: bigint }> {
   const proof = await ctx.gateway.getOutboxProof(outboxId)
-  assert.equal(proof.decoded.kind, "L1_WITHDRAWAL", "outbox item kind")
+  if ("unverified" in proof) throw new Error(`the outbox proof of ${outboxId} is not checked against Settlement's root`)
   const message = Buffer.from(proof.message, "hex")
   const inclusionProof = Buffer.from(proof.inclusionProof, "hex")
-  settlement.decodeOutboxWithdrawal(message)
-  const rebuiltId = settlement.outboxId(DOMAIN_ID, BigInt(proof.batchId), BigInt(proof.decoded.inputIndex), proof.decoded.outboxIndex)
-  assert.equal(rebuiltId.toString(), outboxId, "outbox id rebuilt from the message")
+  // The relay is bound to the id through the proven message bytes
+  // alone; the gateway's decoded copy of the message is not read. The
+  // message is a withdrawal or a burn, the two kinds Settlement relays.
+  const decoded = decodeOutboxMessage(message)
+  const rebuiltId = settlement.outboxId(DOMAIN_ID, proof.batchId, decoded.inputIndex, decoded.outboxIndex)
+  assert.equal(rebuiltId.toString(), outboxId, "outbox id rebuilt from the proven message")
   const root = settlement.outboxProofRoot(message, inclusionProof).toString()
   assert.equal(root, proof.outboxRoot, "outbox root rebuilt from the proof")
-  const batch = await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, proof.batchId)
+  const batch = await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, batchNumber(proof.batchId))
   assert.equal(root, batch?.outboxRoot.toString(), `outbox root Settlement holds for batch ${proof.batchId}`)
   return {
-    tx: ctx.zenon.embedded.settlement.relayMessage(DOMAIN_ID, BigInt(proof.batchId), message, inclusionProof),
+    tx: ctx.zenon.embedded.settlement.relayMessage(DOMAIN_ID, proof.batchId, message, inclusionProof),
     batchId: proof.batchId,
   }
 }
@@ -552,26 +975,59 @@ export async function relay(ctx: Ctx, label: string, outboxId: string): Promise<
   if ((await withdrawalState(ctx, outboxId)) === "released") {
     throw new Error(`${label}: withdrawal ${outboxId} was released before the flow read totalReleased; re-run the flow`)
   }
-  const { tx, batchId } = await step(`${label}: outbox proof matches Settlement's outbox root`, () => relayTemplate(ctx, outboxId))
+  const { tx, batchId } = await step(
+    `${label}: outbox ${outboxId} rebuilt from the proven message and its root matches Settlement's`,
+    () => relayTemplate(ctx, outboxId),
+  )
   await step(`${label}: batch ${batchId} finalized on Settlement`, () =>
     waitFor(`batch ${batchId} to finalize on Settlement`, Number(WITHDRAWAL_DELAY) * 10_000 + 300_000, async () =>
-      (await api.getBatch(DOMAIN_ID, batchId))?.isFinalized ? true : undefined,
+      (await api.getBatch(DOMAIN_ID, batchNumber(batchId)))?.isFinalized ? true : undefined,
     ),
   )
-  if (await api.isOutboxProcessed(Hash.parse(outboxId))) {
-    console.log(`ok ${label}: registered by another sender`)
-  } else {
-    const { accepted } = await send(user, tx, "either")
-    if (accepted) {
-      console.log(`ok ${label}: registered by this flow`)
-    } else if (await api.isOutboxProcessed(Hash.parse(outboxId))) {
-      console.log(`ok ${label}: registered by another sender`)
-    } else {
-      throw new Error(`${label}: RelayMessage was rejected and the outbox ${outboxId} is not processed`)
-    }
-  }
+  await registerRelay(ctx, label, outboxId, tx)
   await conservation(`${label} relay`)
   return info.totalReleased
+}
+
+// Sends the relay unless another sender registered the outbox first.
+// After the send, Settlement must hold the outbox as processed, whether
+// this flow's relay was accepted or another sender's relay came first.
+export async function registerRelay(ctx: Ctx, label: string, outboxId: string, tx: AccountBlockTemplate): Promise<void> {
+  const api = ctx.zenon.embedded.settlement
+  const processed = () => api.isOutboxProcessed(Hash.parse(outboxId))
+  if (await processed()) {
+    console.log(`ok ${label}: registered by another sender`)
+    return
+  }
+  const { accepted } = await send(user, tx, "either")
+  if (accepted) {
+    if (!(await processed())) {
+      throw new Error(`${label}: RelayMessage was accepted but the outbox ${outboxId} is not processed`)
+    }
+    console.log(`ok ${label}: registered by this flow`)
+  } else if (await processed()) {
+    console.log(`ok ${label}: registered by another sender`)
+  } else {
+    throw new Error(`${label}: RelayMessage was rejected and the outbox ${outboxId} is not processed`)
+  }
+}
+
+// Sends pairs until the two sends of one pair are confirmed at the same
+// momentum height, where Settlement orders them by the tie-break of the
+// canonical key. Returns every send and that pair.
+export async function pairInOneMomentum<T>(
+  sendPair: () => Promise<[T, T]>,
+  heightOf: (sent: T) => Promise<number>,
+  maxPairs = 3,
+): Promise<{ sent: T[]; pair: [T, T] }> {
+  const sent: T[] = []
+  for (let i = 0; i < maxPairs; i++) {
+    const pair = await sendPair()
+    sent.push(...pair)
+    const [a, b] = await Promise.all(pair.map(heightOf))
+    if (a === b) return { sent, pair }
+  }
+  throw new Error(`no pair landed in one momentum in ${maxPairs} attempts; the tie-break was not exercised`)
 }
 
 export async function release(ctx: Ctx, label: string, outboxId: string, amount: bigint, releasedBefore: bigint): Promise<void> {

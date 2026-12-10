@@ -1,10 +1,11 @@
 {
   "znndEndpoint": "http://rpc:35997",
+  "allowPlaintextZnndEndpoint": true,
   "networkName": "devnet",
   "confirmationDepth": 3,
   "storagePath": "/var/lib/gateway",
   "listenAddress": "0.0.0.0:35999",
-  "allowedOrigins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+  "allowedOrigins": ["http://127.0.0.1:36003"],
   "domains": [
     {
       "domainId": 1,
@@ -13,5 +14,5 @@
       "workerBinary": "/usr/local/bin/worker-wasm"
     }
   ],
-  "simulation": { "maxConcurrent": 1 }
+  "simulation": { "maxConcurrent": 1, "allowUnisolated": true }
 }

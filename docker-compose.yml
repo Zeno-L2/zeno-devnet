@@ -1,17 +1,24 @@
 # Privileged and cgroup: private only for this local environment: they give the supervisor the
 # uid and cgroup delegation a real deployment would grant through its own container runtime.
+# Privileged mode also lets the supervisor create each worker's
+# network namespace.
 name: zeno-devnet
 
 include:
-  - ${ZENO_DEVNET_SRC:?run the devnet through scripts/devnet.sh}/zenon-network/go-zenon/docker-compose.yml
+  - path:
+      - ${ZENO_DEVNET_SRC:?run the devnet through scripts/devnet.sh}/zenon-network/go-zenon/docker-compose.yml
+      - ./docker/go-zenon.override.yml
 
 services:
   executor: &executor
     build:
       context: ${ZENO_DEVNET_SRC}/zeno/zeno-executor
       target: runtime
+      args:
+        GO_BUILD_TAGS: devnet
       additional_contexts:
         go-zenon: ${ZENO_DEVNET_SRC}/zenon-network/go-zenon
+        go-zenon-git: ${ZENO_DEVNET_SRC}/zenon-network/go-zenon/.git
     command: ["-config", "/etc/executor/executor.json"]
     # The image defaults to the gateway's uid. The supervisor needs root
     # to separate worker uids.
@@ -33,7 +40,9 @@ services:
         mode: 0400
     mem_limit: 1536m
     cpus: 2
-    pids_limit: 256
+    # 1024 per worker plus 256 for the supervisor, which the executor
+    # checks at start (exit 78 below it).
+    pids_limit: 1536
     stop_grace_period: 45s
 
   # The gateway runs unprivileged as uid 9999. Its simulators run as
@@ -45,8 +54,11 @@ services:
     build:
       context: ${ZENO_DEVNET_SRC}/zeno/zeno-executor
       target: runtime
+      args:
+        GO_BUILD_TAGS: devnet
       additional_contexts:
         go-zenon: ${ZENO_DEVNET_SRC}/zenon-network/go-zenon
+        go-zenon-git: ${ZENO_DEVNET_SRC}/zenon-network/go-zenon/.git
     entrypoint: ["gateway"]
     command: ["-config", "/etc/gateway/gateway.json"]
     user: "9999:9999"
@@ -74,9 +86,9 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # executor-b is the replacement executor identity (account index 10),
-  # used only by flow:executor-replacement. Both it and gateway-b start
-  # only when that flow starts them.
+  # The replacement profile holds every executor and gateway that only
+  # a flow starts. executor-b is the replacement executor identity
+  # (account index 10), used only by flow:executor-replacement.
   executor-b:
     <<: *executor
     profiles: ["replacement"]
@@ -99,11 +111,37 @@ services:
       - gateway-b-data:/var/lib/gateway
       - ./config/gateway.json:/etc/gateway/gateway.json:ro
 
+  # executor-dev2 is pillar dev2's executor (account index 11), used
+  # only by flow:round-robin.
+  executor-dev2:
+    <<: *executor
+    profiles: ["replacement"]
+    volumes:
+      - executor-dev2-data:/var/lib/executor
+      - ./config/executor-dev2.json:/etc/executor/executor.json:ro
+    secrets:
+      - source: executor_dev2_key
+        uid: "0"
+        gid: "0"
+        mode: 0400
+
+  gateway-dev2:
+    <<: *gateway
+    profiles: ["replacement"]
+    ports:
+      - "127.0.0.1:36004:35999"
+    volumes:
+      - executor-dev2-data:/var/lib/executor:ro
+      - gateway-dev2-data:/var/lib/gateway
+      - ./config/gateway.json:/etc/gateway/gateway.json:ro
+
 volumes:
   executor-data:
   gateway-data:
   executor-b-data:
   gateway-b-data:
+  executor-dev2-data:
+  gateway-dev2-data:
 
 secrets:
   executor_key:
@@ -116,3 +154,8 @@ secrets:
     # is the public seed of devnet account index 10, for the devnet
     # only, never for any other network.
     environment: EXECUTOR_B_KEY
+  executor_dev2_key:
+    # a4b3e8b6bbecf51a198a646623ef31f44e7a93ef9a7de44f5f1c7c654c240a5e
+    # is the public seed of devnet account index 11, for the devnet
+    # only, never for any other network.
+    environment: EXECUTOR_DEV2_KEY

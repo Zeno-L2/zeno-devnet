@@ -32,12 +32,11 @@ flow("deploy-quota", async (ctx) => {
   for (const tag of ["latest", "finalized"] as const) {
     await accepted.at(tag)
     await step(`contract and balance read at ${tag}`, async () => {
-      const read = await ctx.contracts.contract(vault.contractId.toString(), tag)
-      verified(read, 5)
-      assert.notEqual(read.result.codeHash, null, "codeHash")
-      assert.equal(read.result.sourceCodeHash, vault.codeHash, "sourceCodeHash")
-      assert.equal(read.result.upgradePolicy, "IMMUTABLE", "upgradePolicy")
-      assert.deepEqual(read.result.quota, { purchased: 96, used: 96 }, "quota")
+      const read = verified(await ctx.contracts.contract(vault.contractId.toString(), tag), 5)
+      assert.notEqual(read.codeHash, null, "codeHash")
+      assert.equal(read.sourceCodeHash, vault.codeHash, "sourceCodeHash")
+      assert.equal(read.upgradePolicy, "IMMUTABLE", "upgradePolicy")
+      assert.deepEqual(read.quota, { purchased: BALANCE_LEAF_BYTES, used: BALANCE_LEAF_BYTES }, "quota")
       assert.equal(await balanceAt(ctx, vault, user.address, tag), ONE_ZNN, "balance")
     })
   }

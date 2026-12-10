@@ -1,0 +1,31 @@
+# Applied over go-zenon's devnet compose file. The image names keep
+# go-zenon's own devnet images untouched: building this devnet never
+# retags go-zenon-devnet or go-zenon-devnet-explorer.
+#
+# The devnet publishes on loopback only, whatever the shell exports:
+# these ports replace go-zenon's, so DEVNET_BIND_ADDRESS and the
+# DEVNET_*_PORT variables do not move them.
+services:
+  pillar:
+    image: zeno-devnet-znnd:latest
+    ports: !override
+      - "127.0.0.1:35991:35997"
+  pillar2:
+    image: zeno-devnet-znnd:latest
+  pillar3:
+    image: zeno-devnet-znnd:latest
+  rpc:
+    image: zeno-devnet-znnd:latest
+    ports: !override
+      - "127.0.0.1:35997:35997"
+      - "127.0.0.1:35998:35998"
+  observer:
+    image: zeno-devnet-znnd:latest
+  # The gateway owns host port 35999, so the sync node publishes none.
+  syncnode:
+    image: zeno-devnet-znnd:latest
+    ports: !reset []
+  explorer:
+    image: zeno-devnet-explorer:latest
+    ports: !override
+      - "127.0.0.1:36000:80"

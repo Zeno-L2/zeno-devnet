@@ -33,12 +33,12 @@ flow("worker-crash", async (ctx) => {
     })
     const killed = after.runs[log.runs.length - 1]
     assert.equal(killed.pid, old.pid, "killed worker pid")
-    assert.ok(killed.ended?.startsWith("worker ended (signal killed); restarting in "), `killed worker ended with "${killed.ended}"`)
+    assert.ok(killed.ended?.startsWith("attempt ended (signal killed); restarting in "), `killed worker ended with "${killed.ended}"`)
     const next = after.runs[after.runs.length - 1]
     assert.ok(next.started.endsWith("limits on"), `replacement worker started with "${next.started}", want limits on`)
     assert.equal(await docker("inspect", "-f", "{{.State.StartedAt}}", id), startedAt, "executor container StartedAt")
     assert.equal(await docker("inspect", "-f", "{{.State.Running}}", id), "true", "executor container running")
-    console.log(`ok worker pid ${old.pid} ended (signal killed), supervisor started worker ${next.started}`)
+    console.log(`ok worker pid ${old.pid} attempt ended (signal killed), supervisor started worker ${next.started}`)
   })
 
   const after = await depositTo(ctx, "deposit after the crash", vault.contractId, ONE_ZNN, expect)

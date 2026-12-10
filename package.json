@@ -10,20 +10,31 @@
     "typecheck": "tsc",
     "test": "tsx --test test/*.test.ts",
     "flow:deploy-quota": "tsx flows/deploy-quota.ts",
+    "flow:upgrade": "tsx flows/upgrade.ts",
     "flow:deposit": "tsx flows/deposit.ts",
+    "flow:token-deposit": "tsx flows/token-deposit.ts",
     "flow:call-refund": "tsx flows/call-refund.ts",
     "flow:withdrawal": "tsx flows/withdrawal.ts",
+    "flow:burn": "tsx flows/burn.ts",
     "flow:force-inclusion": "tsx flows/force-inclusion.ts",
     "flow:worker-crash": "tsx flows/worker-crash.ts",
     "flow:crash-recovery": "tsx flows/crash-recovery.ts",
     "flow:executor-replacement": "tsx flows/executor-replacement.ts",
+    "flow:runtime-config": "tsx flows/runtime-config.ts",
     "flow:pause": "tsx flows/pause.ts",
     "flow:fees": "tsx flows/fees.ts",
-    "flows": "npm run flow:deploy-quota && npm run flow:deposit && npm run flow:call-refund && npm run flow:withdrawal && npm run flow:force-inclusion && npm run flow:worker-crash && npm run flow:crash-recovery && npm run flow:executor-replacement && npm run flow:pause && npm run flow:fees"
+    "flow:round-robin": "tsx flows/round-robin.ts",
+    "flow:attack-inputs": "tsx flows/attack-inputs.ts",
+    "flow:attack-submit": "tsx flows/attack-submit.ts",
+    "flow:attack-relay": "tsx flows/attack-relay.ts",
+    "flow:custody": "tsx flows/custody.ts",
+    "flow:attack-pause": "tsx flows/attack-pause.ts",
+    "flow:attack-runtime": "tsx flows/attack-runtime.ts",
+    "flows": "npm run flow:deploy-quota && npm run flow:upgrade && npm run flow:deposit && npm run flow:token-deposit && npm run flow:call-refund && npm run flow:withdrawal && npm run flow:burn && npm run flow:force-inclusion && npm run flow:worker-crash && npm run flow:crash-recovery && npm run flow:executor-replacement && npm run flow:runtime-config && npm run flow:pause && npm run flow:fees && npm run flow:round-robin && npm run flow:attack-inputs && npm run flow:attack-runtime && npm run flow:attack-submit && npm run flow:attack-relay && npm run flow:custody && npm run flow:attack-pause"
   },
   "dependencies": {
-    "zeno-client": "github:Zeno-L2/zeno-client-ts#e9e02d8b12fa4053b8d19b1a4d6257d933bfdc0a",
-    "znn-typescript-sdk": "github:digitalSloth/znn-typescript-sdk#75cd2565bd388c1df6b441bfcc1670e8da483c77"
+    "zeno-client": "github:Zeno-L2/zeno-client-ts#72217298888086d33fec43ad5b1b7745b77531a3",
+    "znn-typescript-sdk": "github:digitalSloth/znn-typescript-sdk#36b1681badde234e035d0224cc0ad24229bc965a"
   },
   "devDependencies": {
     "@types/node": "^22",

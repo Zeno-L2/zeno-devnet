@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { DOMAIN_ID } from "../src/devnet.js"
-import { BALANCE_LEAF_BYTES, ONE_ZNN, balanceAt, buyStorage, deployVault, depositTo, executorDown, expectDeposited, flow, step, user } from "./lib.js"
+import { BALANCE_LEAF_BYTES, ONE_ZNN, balanceAt, batchNumber, buyStorage, deployVault, depositTo, executorDown, expectDeposited, flow, step, user } from "./lib.js"
 
 flow("crash-recovery", async (ctx) => {
   const vault = await deployVault(ctx, "vault")
@@ -16,7 +16,7 @@ flow("crash-recovery", async (ctx) => {
   const accepted = await first.at("latest")
   await step(`batch ${accepted.batchId} accepted and not finalized, above finalized batch ${anchor}`, async () => {
     assert.ok(accepted.batchId > anchor, `batch ${accepted.batchId} is not above finalized batch ${anchor}`)
-    assert.equal((await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, accepted.batchId))?.isFinalized, false, "batch finalized")
+    assert.equal((await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, batchNumber(accepted.batchId)))?.isFinalized, false, "batch finalized")
   })
 
   const second = await executorDown(ctx.executor, "kill", () =>

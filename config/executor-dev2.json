@@ -1,0 +1,19 @@
+{
+  "executorAddress": "z1qrscuds7v2lxe5uugy94lcum9wx2wjdkf6jh8s",
+  "networkName": "devnet",
+  "pillarName": "dev2",
+  "znndEndpoint": "http://rpc:35997",
+  "allowPlaintextZnndEndpoint": true,
+  "confirmationDepth": 3,
+  "storagePath": "/var/lib/executor",
+  "submissionKeySource": { "kind": "FILE", "path": "/run/secrets/executor_dev2_key" },
+  "workerBinaries": { "0": "/usr/local/bin/worker-wasm" },
+  "workers": [
+    {
+      "domainId": 1,
+      "stfSpecHash": "0000000000000000000000000000000000000000000000000000000000000001",
+      "memoryLimit": 1073741824,
+      "cpuLimit": 1.0
+    }
+  ]
+}

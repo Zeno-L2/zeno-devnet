@@ -1,21 +1,24 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
-import { GatewayClient } from "zeno-client"
+import { GatewayClient, nodeSendSource, nodeSettlementSource } from "zeno-client"
 import { Hash, ZNN_ZTS, settlement, type Address } from "znn-typescript-sdk"
-import { DOMAIN_ID, FUSE_QSR, GATEWAY_B_URL, PILLAR_NAME, keyPair, waitFor, waitHeight } from "../src/devnet.js"
+import { DOMAIN_ID, FUSE_QSR, GATEWAY_B_URL, PILLAR_NAME, keyPair } from "../src/devnet.js"
 import {
   ONE_ZNN,
   PLASMA_LIMIT,
+  batchNumber,
+  caughtUp,
   compose,
   docker,
   expectRefund,
   expectStatus,
   flow,
+  quiesce,
+  quiesced,
   send,
   serviceContainer,
   startExecutor,
   step,
-  supervisorLog,
   track,
   user,
   type Ctx,
@@ -24,6 +27,7 @@ import {
 const original = keyPair("executor").address
 const replacement = keyPair("executorB").address
 const admin = keyPair("admin")
+const producer = keyPair("producer")
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 type Via = <T>(fn: () => Promise<T>) => Promise<T>
@@ -77,66 +81,18 @@ async function registerExecutor(ctx: Ctx, address: Address, label: string, via: 
       console.log("ok already registered")
       return
     }
-    // The first send starts a challenge, replaces one for other
-    // parameters, applies a due one, or is refused as not yet due.
-    await via(() => send(admin, api.registerExecutor(PILLAR_NAME, address), "either"))
-    if ((await registrationHeight(ctx, address)) !== undefined) {
-      console.log("ok applied a challenge left by an earlier run")
-      return
-    }
-    const challenge = (await api.getTimeChallengesInfo()).list.find((c) => c.methodName === "RegisterExecutor")
-    if (challenge === undefined) throw new Error("no RegisterExecutor time challenge after the first send")
-    await waitHeight(Number(challenge.dueHeight) + 1)
-    await via(() => send(admin, api.registerExecutor(PILLAR_NAME, address)))
+    // Settlement applies a registration from the pillar's block
+    // producer at once.
+    await via(() => send(producer, api.registerExecutor(address)))
     if ((await registrationHeight(ctx, address)) === undefined) {
-      throw new Error(`the executor set does not name ${address} after the confirming send`)
+      throw new Error(`the executor set does not name ${address} after the registration`)
     }
   })
 }
 
-async function quiesced(ctx: Ctx): Promise<boolean> {
-  const info = await ctx.zenon.embedded.settlement.getDomainInfo(DOMAIN_ID)
-  return info !== null && info.inputCursor !== null && info.inputCursor.consumedInputCount === info.receivedInputCount
-}
-
-async function quiesce(ctx: Ctx, timeoutMs: number): Promise<void> {
-  await waitFor(`domain ${DOMAIN_ID} to consume every input Settlement received`, timeoutMs, async () =>
-    (await quiesced(ctx)) ? true : undefined,
-  )
-}
-
-// Waits until the gateway serves Settlement's latest batch. It fails when
-// the supervisor halts, the gateway turns INCONSISTENT, or the gateway's
-// latest batch id stops rising for stallMs.
-async function caughtUp(ctx: Ctx, gateway: GatewayClient, id: string, label: string, stallMs: number): Promise<void> {
-  let best: number | undefined
-  let since = Date.now()
-  const result = await waitFor<{ ended?: string; batchId?: number }>(`${label} to catch up`, Number.POSITIVE_INFINITY, async () => {
-    if (Date.now() - since >= stallMs) {
-      return { ended: `the gateway's latest batch stayed at ${best ?? -1} for ${stallMs / 60_000} minutes` }
-    }
-    const runs = (await supervisorLog(id)).runs
-    const ended = runs.length > 0 ? runs[runs.length - 1].ended : undefined
-    if (ended !== undefined && (ended.startsWith("HALTED") || ended.startsWith("CONFIG_ERROR"))) return { ended }
-    const head = await gateway.getHead(DOMAIN_ID)
-    if (head.status === "INCONSISTENT") return { ended: `gateway INCONSISTENT at batch ${head.inconsistentAt}` }
-    const latest = head.latest?.batchId ?? -1
-    if (best === undefined || latest > best) {
-      best = latest
-      since = Date.now()
-    }
-    const nextBatchId = (await ctx.zenon.embedded.settlement.getDomainInfo(DOMAIN_ID))?.inputCursor?.nextBatchId
-    if (nextBatchId === undefined) return undefined
-    if (head.status === "OK" && (nextBatchId === 0 || latest === nextBatchId - 1)) return { batchId: nextBatchId - 1 }
-    return undefined
-  })
-  if (result.ended !== undefined) throw new Error(`${label} stopped catching up: ${result.ended}; check docker logs ${id}`)
-  console.log(`ok ${label} at Settlement's batch ${result.batchId}`)
-}
-
-async function submittedBy(ctx: Ctx, batchId: number, address: Address, label: string): Promise<void> {
+async function submittedBy(ctx: Ctx, batchId: bigint, address: Address, label: string): Promise<void> {
   await step(`batch ${batchId} submitted by ${label}`, async () => {
-    const batch = await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, batchId)
+    const batch = await ctx.zenon.embedded.settlement.getBatch(DOMAIN_ID, batchNumber(batchId))
     assert.ok(batch !== null, `batch ${batchId} has no Settlement entry`)
     const registered = await registrationHeight(ctx, address)
     assert.ok(registered !== undefined, `the executor set does not name ${label}`)
@@ -204,8 +160,8 @@ flow("executor-replacement", async (ctx) => {
     await act(() => startExecutor(executorB))
     await act(() => docker("start", gatewayB))
     const gwB = await GatewayClient.connect(GATEWAY_B_URL, {
-      batches: (d, b) => api.getBatch(d, b),
-      sends: (hash) => ctx.zenon.ledger.getAccountBlockByHash(hash),
+      settlement: nodeSettlementSource(ctx.zenon.ledger),
+      sends: nodeSendSource(ctx.zenon.ledger),
     })
     const ctxB: Ctx = { ...ctx, gateway: gwB }
 
@@ -236,7 +192,7 @@ flow("executor-replacement", async (ctx) => {
 
     await step("the original executor rebuilt executor-b's batches", async () => {
       await caughtUp(ctx, ctx.gateway, ctx.executor, "the original executor", 600_000)
-      const r = await ctx.gateway.getReceipt(finalB.sendHash)
+      const r = (await ctx.gateway.getReceipt(finalB.sendHash)).unverified
       assert.equal(r.tag, "finalized", "receipt tag on the original executor's gateway")
       assert.equal(r.verified, true, "receipt verified on the original executor's gateway")
       assert.equal(r.batchId, finalB.batchId, "batch id on the original executor's gateway")
