@@ -31,7 +31,7 @@ One-command local devnet for Zeno: go-zenon's devnet nodes, the executor and gat
 
 ## Gotchas
 
-- A direct `docker compose` command needs `EXECUTOR_KEY=<index 3 seed>`, `EXECUTOR_B_KEY=<index 10 seed>` and `EXECUTOR_DEV2_KEY=<index 11 seed>` in its environment, or Compose cannot create the secrets.
+- A direct `docker compose` command needs `EXECUTOR_KEY=<index 3 seed>`, `EXECUTOR_B_KEY=<index 10 seed>` and `EXECUTOR_DEV2_KEY=<index 11 seed>` in its environment, or Compose cannot create the secrets, and `ZENO_DEVNET_SRC` (`<this repo>/.sources`, or the local root with `ZENO_DEVNET_LOCAL=1`), or Compose refuses to run.
 - go-zenon's compose fixes container and network names, so another Compose project owning `znnd-devnet-*` (even stopped) blocks `up`. zeno-executor's `scripts/devnet-test.sh` uses the same container and network names.
 - Local mode needs `npx tsc` in zeno-client-ts and znn-typescript-sdk after their checkouts change: `up` copies and links their builds, not their sources, and refuses a copy that differs from the build.
 - A cold `rpc` node stays at height 1 until the pillars pass the libp2p spork height; `config` waits for it to reach the frontier.

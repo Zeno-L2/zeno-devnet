@@ -42,7 +42,7 @@ To move the devnet to new commits, edit `sources.txt` and run `scripts/devnet.sh
 | `scripts/devnet.sh up` | Builds the images, starts the nodes and the explorer, starts the console, configures the network, starts the executor and the gateway, then runs `status`. |
 | `scripts/devnet.sh up --no-config` | Same, without configuration or the executor and gateway. Register the executor by hand through the console's Admin area, or run `config` later. |
 | `scripts/devnet.sh config` | Sends only the configuration that is missing, starts the executor and gateway, waits for the gateway, then runs `status`. It also creates `executor-b`, `gateway-b`, `executor-dev2` and `gateway-dev2` and leaves them stopped. |
-| `scripts/devnet.sh status` | One `ok` or `FAIL` line per check: each container, the console, the node, the configuration, the conservation check (counter consistency for domain 1 ZNN and the fee counters, not Settlement's balance) and the gateway. It also checks that every port the project's containers publish is on `127.0.0.1`. Exits 1 on any `FAIL`. |
+| `scripts/devnet.sh status` | One `ok` or `FAIL` line per check: each container, the console, the node, the configuration, the conservation check (counter consistency for domain 1 ZNN and the fee counters, and Settlement's balance against what it owes) and the gateway. It also checks that every port the project's containers publish is on `127.0.0.1`. Exits 1 on any `FAIL`. |
 | `scripts/devnet.sh down` | Stops the console and the containers. The chain survives, so the next `up` resumes it. |
 | `scripts/devnet.sh wipe` | Stops the console, removes the Compose project `zeno-devnet` with its volumes, and deletes `.devnet/`. It keeps `.sources/`. |
 
@@ -101,10 +101,11 @@ Without full isolation (no root, no delegable cgroup v2, or no network namespace
 
 ## Direct Compose commands
 
-The `executor_key`, `executor_b_key` and `executor_dev2_key` secrets come from the environment, so every direct command needs the index 3 seed in `EXECUTOR_KEY`, the index 10 seed in `EXECUTOR_B_KEY` and the index 11 seed in `EXECUTOR_DEV2_KEY`. Without them Compose cannot create the secrets. The `environment:` secret source holds a public devnet seed and is for the devnet only. A deployment gives the executor its key through a file or an external secret.
+The `executor_key`, `executor_b_key` and `executor_dev2_key` secrets come from the environment, so every direct command needs the index 3 seed in `EXECUTOR_KEY`, the index 10 seed in `EXECUTOR_B_KEY` and the index 11 seed in `EXECUTOR_DEV2_KEY`. Without them Compose cannot create the secrets. It also needs `ZENO_DEVNET_SRC`, the folder that holds the sources: `.sources/` here, or the `<root>` of [Sources](#sources) with `ZENO_DEVNET_LOCAL=1`. Compose refuses to run without it. The `environment:` secret source holds a public devnet seed and is for the devnet only. A deployment gives the executor its key through a file or an external secret.
 
 ```sh
-EXECUTOR_KEY=bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e \
+ZENO_DEVNET_SRC="$PWD/.sources" \
+  EXECUTOR_KEY=bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e \
   EXECUTOR_B_KEY=94b472df6365ac1365b4989d7e37961b4a620eb352d57941140d70bcc10c1804 \
   EXECUTOR_DEV2_KEY=a4b3e8b6bbecf51a198a646623ef31f44e7a93ef9a7de44f5f1c7c654c240a5e \
   docker compose -p zeno-devnet -f docker-compose.yml logs executor gateway
@@ -168,8 +169,8 @@ One-time browser setup:
 2. In the wallet, open Settings, then Network. Set chain id 69, network id 69 and node `ws://localhost:35998`.
 3. In the console, open the network indicator and set the same chain id, network id and node.
 4. The gateway `http://127.0.0.1:35999` and domain 1 are the console defaults. Check them in the network indicator and Settings, because a browser that saved other settings keeps them.
-5. Enter the index 1 address under "Administrator address" in Settings to open the Admin area.
-6. Import the mnemonic into the wallet to sign. Never send from index 3.
+5. Import the mnemonic into the wallet to sign. Never send from index 3.
+6. Connect the index 1 account, the network administrator, to open the Admin area.
 7. The wallet's grant and the console's saved settings are kept per origin. A browser that used the console at another origin, such as `http://localhost:36003` or port 5173, grants the wallet and sets the console's network again at `http://127.0.0.1:36003`.
 
 ## Attaching scripts
@@ -224,7 +225,7 @@ The fee flow first waits for the fee epoch queue to empty, up to about 35 minute
 The executor-replacement flow stops the original executor for about 15 minutes, with executor-b registered for about 10 of them. While executor-b is registered, gateway A on port 35999, and the console with it, reports domain 1 as `SYNCING`; it returns to `OK` once the original executor rebuilds executor-b's batches. On a pass, a failure or the first Ctrl-C the flow restores the original registration, starts the original executor, waits for it to catch up and stops executor-b and gateway-b, which takes up to about 10 minutes. Every flow refuses to start while executor-b runs. After a second Ctrl-C, a kill or a restore failure, run `scripts/devnet.sh config`: it re-registers the original executor, starts it, and stops executor-b and gateway-b. When executor-b halts at its catch-up, its volume holds a batch Settlement did not accept; remove its state with the three commands below, then run the flow again. When the original executor halts rebuilding executor-b's batches, the two builds disagree, which is a defect: `scripts/devnet.sh wipe`, then `up`.
 
 ```sh
-export EXECUTOR_KEY=bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e EXECUTOR_B_KEY=94b472df6365ac1365b4989d7e37961b4a620eb352d57941140d70bcc10c1804
+export ZENO_DEVNET_SRC="$PWD/.sources" EXECUTOR_KEY=bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e EXECUTOR_B_KEY=94b472df6365ac1365b4989d7e37961b4a620eb352d57941140d70bcc10c1804
 docker compose -p zeno-devnet -f docker-compose.yml --profile replacement rm -sf executor-b gateway-b
 docker volume rm zeno-devnet_executor-b-data zeno-devnet_gateway-b-data && scripts/devnet.sh config
 ```
