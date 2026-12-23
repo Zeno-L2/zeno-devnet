@@ -667,6 +667,37 @@ echo "curls=$(grep -c '^curl ' "$TMP/calls.log")"
   assert.equal(m.curls, "150")
 })
 
+test("up and config fetch and install nothing when Docker does not answer", (t) => {
+  const { tmp, funcs } = scratch(t)
+  makeBin(tmp, { docker: "exit 1" })
+  fs.mkdirSync(path.join(tmp, "root", "scripts"), { recursive: true })
+  fs.copyFileSync(script, path.join(tmp, "root", "scripts", "devnet.sh"))
+  writeSources(tmp, `zeno/demo https://example.invalid/demo.git ${pin}`)
+  for (const command of ["up", "up --no-config", "config"]) {
+    const m = parse(run(tmp, funcs, `
+PATH="$TMP/bin:$PATH"
+rm -f "$TMP/calls.log"
+msg="$(bash "$TMP/root/scripts/devnet.sh" ${command} 2>&1)"; echo "rc=$?"; echo "msg=$msg"
+echo "calls=$(cut -d ' ' -f 1,2 "$TMP/calls.log" | tr '\n' '|')"
+`))
+    assert.equal(m.rc, "1", command)
+    assert.equal(m.msg, "Docker does not answer; install or start it, then rerun", command)
+    assert.equal(m.calls, "docker version|", command)
+  }
+})
+
+test("status says that Docker does not answer, not that each container is down", (t) => {
+  const { tmp, funcs } = scratch(t)
+  statusBin(tmp)
+  makeBin(tmp, { docker: "exit 1", lsof: "exit 0" })
+  const m = parse(run(tmp, funcs, `
+PATH="$TMP/bin:$PATH"
+msg="$(status 2>&1)"; echo "rc=$?"; echo "msg=$msg"
+`))
+  assert.equal(m.rc, "1")
+  assert.equal(m.msg, "Docker does not answer; install or start it, then rerun")
+})
+
 test("status and down fetch nothing", (t) => {
   const { tmp, funcs } = scratch(t)
   makeBin(tmp, { docker: statusDocker })
