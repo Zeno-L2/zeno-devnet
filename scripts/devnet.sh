@@ -66,6 +66,11 @@ require_lsof() {
   command -v lsof >/dev/null 2>&1 || { echo "lsof is not installed; scripts/devnet.sh uses it to find the process listening on port $console_port" >&2; return 1; }
 }
 
+# Fails with a message when the Docker daemon does not answer.
+require_docker() {
+  docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || { echo "Docker does not answer; install or start it, then rerun" >&2; return 1; }
+}
+
 # True when the console process this repo started is alive and listens
 # on the console port.
 console_listening() {
@@ -263,6 +268,7 @@ configure() {
 
 status() {
   require_lsof || return 1
+  require_docker || return 1
   local failed=0 ports=ok running svc id name ips ip
   running="$(compose ps --status running --services 2>/dev/null || true)"
   for svc in pillar pillar2 pillar3 rpc observer explorer executor gateway; do
@@ -348,8 +354,10 @@ up() {
   status
 }
 
+# Docker comes first: without it, up would fetch and install for minutes
+# and then fail.
 case "${1:-}" in
-  up | config) sources ;;
+  up | config) require_docker; sources ;;
 esac
 
 case "${1:-}" in
