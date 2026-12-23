@@ -1,10 +1,8 @@
 import assert from "node:assert/strict"
-import { BlockTypeEnum, SETTLEMENT_ADDRESS, ZNN_ZTS, settlement, type AccountBlockTemplate } from "znn-typescript-sdk"
-import { DOMAIN_ID, FEE_EPOCH_MOMENTUMS, ZNN_PER_BYTE_OF_STATE, keyPair, waitFor } from "../src/devnet.js"
+import { ZNN_ZTS, settlement, type AccountBlockTemplate } from "znn-typescript-sdk"
+import { DOMAIN_ID, FEE_EPOCH_MOMENTUMS, ZNN_PER_BYTE_OF_STATE, keyPair } from "../src/devnet.js"
 import {
   BALANCE_LEAF_BYTES,
-  MOMENTUM_MS,
-  UPDATE_INTERVAL,
   batchNumber,
   buyStorage,
   deployVault,
@@ -12,6 +10,7 @@ import {
   flow,
   send,
   step,
+  updateAt,
   waitPauseSettable,
   type Ctx,
 } from "./lib.js"
@@ -35,25 +34,6 @@ function adminSend(tx: AccountBlockTemplate, want: boolean | "either" = true): R
   })
   adminQueue = run.catch(() => undefined)
   return run
-}
-
-// Waits for an accepted Settlement Update whose receive acknowledges a
-// momentum at or above height; returns that acknowledged height.
-async function updateAt(ctx: Ctx, height: number): Promise<number> {
-  const updateData = ctx.zenon.embedded.settlement.update().data
-  const wait = (Math.max(0, height - (await frontierHeight(ctx))) + UPDATE_INTERVAL + 10) * MOMENTUM_MS + 120_000
-  return waitFor(`a Settlement Update acknowledging momentum ${height}`, wait, async () => {
-    const { list } = await ctx.zenon.ledger.getAccountBlocksByPage(SETTLEMENT_ADDRESS, 0, 50)
-    for (const block of list) {
-      if (block.blockType !== BlockTypeEnum.ContractReceive || block.momentumAcknowledged.height < height) continue
-      const data = Buffer.from(block.data)
-      if (data.length !== 8 || data.readBigUInt64BE() !== 1n) continue
-      if (block.pairedAccountBlock !== undefined && Buffer.from(block.pairedAccountBlock.data).equals(Buffer.from(updateData))) {
-        return block.momentumAcknowledged.height
-      }
-    }
-    return undefined
-  })
 }
 
 // Only a global relay pause holds fee settlement and CollectReward. A

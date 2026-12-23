@@ -268,10 +268,7 @@ async function round(ctx: Ctx, n: number, global: boolean, want: string | undefi
   await step(`${pre}: only ${W.name}'s executor sent SubmitBatch, and Settlement accepted ${ids.length}`, async () => {
     // getBatch reads Settlement's state before the receive that wrote
     // it is in a momentum; a send gains its paired receive only then.
-    const won = await waitFor(`${W.name}'s SubmitBatch receives to be in a momentum`, (CONFIRMATION_DEPTH + 10) * MOMENTUM_MS, async () => {
-      const counts = await submitsAbove(ctx, W.address, heights.get(W)!)
-      return counts.unreceived === 0 ? counts : undefined
-    })
+    const won = await submitsAbove(ctx, W.address, heights.get(W)!)
     assert.equal(won.accepted, ids.length, `accepted SubmitBatch sends from ${W.name}'s executor (of ${won.sent})`)
     const lost = await submitsAbove(ctx, L.address, heights.get(L)!)
     assert.equal(lost.sent, 0, `SubmitBatch sends from ${L.name}'s executor, which follows`)

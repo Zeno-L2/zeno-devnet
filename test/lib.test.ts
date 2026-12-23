@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { test, type TestContext } from "node:test"
 import { GatewayClient, GatewayVerificationError, l1Caller, parseInterface, type ReadAnswer, type ReceiptResult, type RootChecked, type SettlementSource } from "zeno-client"
-import { Address, Hash, SettlementContract, TOKEN_ADDRESS, TokenStandard, Zenon, ZNN_ZTS, settlement, type AccountBlockTemplate, type Client, type KeyPair } from "znn-typescript-sdk"
+import { Address, BlockTypeEnum, Hash, SettlementContract, TOKEN_ADDRESS, TokenStandard, Zenon, ZNN_ZTS, settlement, type AccountBlockTemplate, type Client, type KeyPair } from "znn-typescript-sdk"
 import { CONFIRMATION_DEPTH } from "../src/devnet.js"
 import {
   ATTACK_ACCEPTED,
@@ -37,6 +37,9 @@ import {
   type Member,
   type Vault,
   submitsAbove,
+  confirmedBlock,
+  sendsAbove,
+  updateAt,
   unreceivedFrom,
   waitConfirmed,
   confirmHeld,
@@ -970,48 +973,187 @@ test("unreceivedFrom lists nothing when no send matches", () => {
   assert.deepEqual(unreceivedFrom([{ hash: Hash.parse(id), address: TOKEN_ADDRESS, tokenStandard: ZNN_ZTS }], TOKEN_ADDRESS, zdev), [])
 })
 
-// A ledger whose account chain holds the given blocks from height 1,
-// and whose receives answer with the given 8-byte result.
-function submitLedger(blocks: { data: Buffer; paired?: string }[], results: Record<string, bigint>): Ctx {
-  const result = (n: bigint) => {
-    const b = Buffer.alloc(8)
-    b.writeBigUInt64BE(n)
-    return b
-  }
-  return {
+// An 8-byte receive result.
+const resultData = (n: bigint) => {
+  const b = Buffer.alloc(8)
+  b.writeBigUInt64BE(n)
+  return b
+}
+
+// A ledger whose account chain holds the given blocks from height 1.
+// The block at height h has hash ("a" + h) repeated. A send answers
+// by hash with its receive once `unpaired` reads of it have passed,
+// and the receive answers confirmed with its 8-byte result. A send
+// with an unpaired count lists without its receive. Every hash read
+// is recorded in reads.
+function submitLedger(blocks: { data: Buffer; receive?: string; unpaired?: number }[], results: Record<string, bigint>) {
+  const reads: string[] = []
+  const sendHash = (i: number) => `a${i + 1}`.repeat(32)
+  const paired = (b: (typeof blocks)[number]) => (b.receive === undefined ? undefined : { hash: Hash.parse(b.receive) })
+  const ledger = {
     zenon: {
       ledger: {
         getAccountBlocksByHeight: async (_address: Address, height: number) => ({
-          list: blocks.slice(height - 1).map((b) => ({
+          list: blocks.slice(height - 1).map((b, i) => ({
+            hash: Hash.parse(sendHash(height - 1 + i)),
             data: b.data,
-            pairedAccountBlock: b.paired === undefined ? undefined : { hash: Hash.parse(b.paired) },
+            pairedAccountBlock: b.unpaired === undefined ? paired(b) : undefined,
           })),
         }),
-        getAccountBlockByHash: async (hash: Hash) => ({ data: result(results[hash.toString()]) }),
+        getAccountBlockByHash: async (hash: Hash) => {
+          const h = hash.toString()
+          reads.push(h)
+          const i = blocks.findIndex((_, j) => sendHash(j) === h)
+          if (i >= 0) {
+            const seen = reads.filter((r) => r === h).length
+            return { pairedAccountBlock: seen > (blocks[i].unpaired ?? 0) ? paired(blocks[i]) : undefined }
+          }
+          if (!(h in results)) return null
+          return { confirmationDetail: { momentumHeight: 9 }, data: resultData(results[h]) }
+        },
       },
     },
   } as unknown as Ctx
+  return { ledger, reads }
 }
 
 const submitBatchData = Buffer.concat([Buffer.from(SettlementContract.abi.getSighash("SubmitBatch").slice(2), "hex"), Buffer.alloc(32)])
 
-test("submitsAbove counts accepted, refused and not yet received SubmitBatch sends above the height", async () => {
-  const ledger = submitLedger(
+test("submitsAbove counts accepted and refused SubmitBatch sends above the height", async () => {
+  const { ledger } = submitLedger(
     [
-      { data: submitBatchData, paired: "01".repeat(32) },
-      { data: Buffer.from("deadbeef", "hex"), paired: "02".repeat(32) },
-      { data: submitBatchData, paired: "03".repeat(32) },
-      { data: submitBatchData, paired: "04".repeat(32) },
-      { data: submitBatchData },
+      { data: submitBatchData, receive: "01".repeat(32) },
+      { data: Buffer.from("deadbeef", "hex"), receive: "02".repeat(32) },
+      { data: submitBatchData, receive: "03".repeat(32) },
+      { data: submitBatchData, receive: "04".repeat(32) },
+      { data: submitBatchData, receive: "05".repeat(32) },
     ],
-    { ["01".repeat(32)]: 1n, ["02".repeat(32)]: 1n, ["03".repeat(32)]: 1n, ["04".repeat(32)]: 2n },
+    { ["01".repeat(32)]: 1n, ["02".repeat(32)]: 1n, ["03".repeat(32)]: 1n, ["04".repeat(32)]: 2n, ["05".repeat(32)]: 1n },
   )
-  assert.deepEqual(await submitsAbove(ledger, user.address, 1), { sent: 3, accepted: 1, unreceived: 1 })
+  assert.deepEqual(await submitsAbove(ledger, user.address, 1), { sent: 3, accepted: 2 })
 })
 
 test("submitsAbove counts nothing on a chain with no SubmitBatch send", async () => {
-  const ledger = submitLedger([{ data: Buffer.from("deadbeef", "hex"), paired: "02".repeat(32) }], { ["02".repeat(32)]: 1n })
-  assert.deepEqual(await submitsAbove(ledger, user.address, 0), { sent: 0, accepted: 0, unreceived: 0 })
+  const { ledger } = submitLedger([{ data: Buffer.from("deadbeef", "hex"), receive: "02".repeat(32) }], { ["02".repeat(32)]: 1n })
+  assert.deepEqual(await submitsAbove(ledger, user.address, 0), { sent: 0, accepted: 0 })
+})
+
+test("submitsAbove waits for a SubmitBatch send's receive until a momentum confirms it", async (t) => {
+  const S = "a2".repeat(32)
+  const { ledger, reads } = submitLedger(
+    [
+      { data: submitBatchData, receive: "01".repeat(32) },
+      { data: submitBatchData, receive: "06".repeat(32), unpaired: 2 },
+    ],
+    { ["01".repeat(32)]: 2n, ["06".repeat(32)]: 1n },
+  )
+  assert.deepEqual(await driven(t, () => submitsAbove(ledger, user.address, 0)), { sent: 2, accepted: 1 })
+  assert.equal(reads.filter((h) => h === S).length, 3, "reads of S")
+  assert.equal(reads.filter((h) => h === "06".repeat(32)).length, 1, "reads of S's receive")
+})
+
+test("submitsAbove fails with the send's hash when no momentum confirms its receive", async (t) => {
+  const S = "a1".repeat(32)
+  const { ledger } = submitLedger([{ data: submitBatchData, receive: "01".repeat(32), unpaired: Infinity }], { ["01".repeat(32)]: 1n })
+  await assert.rejects(
+    driven(t, () => submitsAbove(ledger, user.address, 0)),
+    new RegExp(`timed out after 300000 ms waiting for the receive of ${S} to be in a momentum`),
+  )
+})
+
+// A ledger whose by-hash read of each hash answers with the listed
+// answers in turn, the last one for every later read, and records
+// every hash it reads.
+function byHashLedger(answers: Record<string, unknown[]>, extra: Record<string, unknown> = {}) {
+  const reads: string[] = []
+  const ledger = {
+    getAccountBlockByHash: async (hash: Hash) => {
+      const h = hash.toString()
+      const seen = reads.filter((r) => r === h).length
+      reads.push(h)
+      const list = answers[h] ?? [null]
+      return list[Math.min(seen, list.length - 1)]
+    },
+    ...extra,
+  }
+  return { ledger, reads }
+}
+
+test("sendsAbove waits for a listed receive until a momentum confirms it", async (t) => {
+  const R = "c6".repeat(32)
+  const d1 = { hash: Hash.parse("d1".repeat(32)) }
+  const d2 = { hash: Hash.parse("d2".repeat(32)) }
+  const { ledger, reads } = byHashLedger(
+    { [R]: [null, null, { confirmationDetail: { momentumHeight: 9 }, descendantBlocks: [d1, d2] }] },
+    {
+      getAccountBlocksByPage: async () => ({
+        list: [
+          { hash: Hash.parse(R), height: 6, blockType: BlockTypeEnum.ContractReceive },
+          { hash: Hash.parse("c5".repeat(32)), height: 5, blockType: BlockTypeEnum.ContractSend },
+          { hash: Hash.parse("c4".repeat(32)), height: 4, blockType: BlockTypeEnum.ContractReceive },
+        ],
+        more: false,
+      }),
+    },
+  )
+  const sent = await driven(t, () => sendsAbove({ zenon: { ledger } } as unknown as Ctx, 4))
+  assert.deepEqual(sent, [d1, d2])
+  assert.deepEqual(reads, [R, R, R])
+})
+
+test("sendsAbove lists each receive once while the chain grows during a wait", async () => {
+  // Page p lists the heights frontier - p * 50 down to
+  // frontier - (p + 1) * 50 + 1, as the node does. The first by-hash
+  // read moves the frontier from 60 to 62.
+  let frontier = 60
+  const hashAt = (h: number) => Hash.parse(h.toString(16).padStart(64, "0"))
+  const ledger = {
+    getAccountBlocksByPage: async (_address: Address, page: number, size: number) => {
+      const top = frontier - page * size
+      const list = []
+      for (let h = top; h > Math.max(0, top - size); h--) list.push({ hash: hashAt(h), height: h, blockType: BlockTypeEnum.ContractReceive })
+      return { list, more: top - size > 0 }
+    },
+    getAccountBlockByHash: async (hash: Hash) => {
+      frontier = 62
+      const height = parseInt(hash.toString(), 16)
+      return { confirmationDetail: { momentumHeight: 9 }, descendantBlocks: [{ height }] }
+    },
+  }
+  const sent = await sendsAbove({ zenon: { ledger } } as unknown as Ctx, 5)
+  const heights = sent.map((d) => (d as unknown as { height: number }).height)
+  assert.deepEqual(heights, Array.from({ length: 55 }, (_, i) => 60 - i))
+})
+
+test("confirmedBlock fails with the block's hash when no momentum confirms it", async (t) => {
+  const hash = "e7".repeat(32)
+  const { ledger } = byHashLedger({})
+  await assert.rejects(
+    driven(t, () => confirmedBlock({ zenon: { ledger } } as unknown as Ctx, Hash.parse(hash))),
+    new RegExp(`timed out after 300000 ms waiting for block ${hash} to be in a momentum`),
+  )
+})
+
+test("updateAt accepts a listed Update receive only once a momentum confirms it", async (t) => {
+  const R = "f1".repeat(32)
+  const U = Buffer.from("0102030405060708", "hex")
+  const listed = {
+    hash: Hash.parse(R),
+    blockType: BlockTypeEnum.ContractReceive,
+    momentumAcknowledged: { height: 120 },
+    data: resultData(1n),
+    pairedAccountBlock: { data: U },
+  }
+  const { ledger, reads } = byHashLedger(
+    { [R]: [null, null, { ...listed, confirmationDetail: { momentumHeight: 121 } }] },
+    {
+      getFrontierMomentum: async () => ({ height: 100 }),
+      getAccountBlocksByPage: async () => ({ list: [listed], more: false }),
+    },
+  )
+  const fees = { zenon: { ledger, embedded: { settlement: { update: () => ({ data: U }) } } } } as unknown as Ctx
+  assert.equal(await driven(t, () => updateAt(fees, 110)), 120)
+  assert.equal(reads.filter((h) => h === R).length, 3, "reads of R")
 })
 
 test("waitConfirmed waits until the height is the confirmation depth behind the frontier", async (t) => {

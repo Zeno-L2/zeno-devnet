@@ -28,13 +28,16 @@ import {
 } from "zeno-client"
 import {
   Address,
+  BlockTypeEnum,
   EMPTY_ADDRESS,
   Hash,
   RPC_MAX_PAGE_SIZE,
+  SETTLEMENT_ADDRESS,
   SettlementContract,
   ZNN_ZTS,
   Zenon,
   settlement,
+  type AccountBlock,
   type AccountBlockTemplate,
   type KeyPair,
   type TokenStandard,
@@ -254,36 +257,63 @@ export function unreceivedFrom(
     .map((b) => b.hash)
 }
 
-// The SubmitBatch sends on the account chain above the height: how many
-// Settlement accepted, and how many have no receive in a momentum yet.
-export async function submitsAbove(
-  ctx: Ctx,
-  address: Address,
-  above: number,
-): Promise<{ sent: number; accepted: number; unreceived: number }> {
+// The SubmitBatch sends on the account chain above the height, and how
+// many Settlement accepted. The node gives a send its paired receive
+// only once a momentum confirms that receive, so each count waits up
+// to 5 minutes per send for it.
+export async function submitsAbove(ctx: Ctx, address: Address, above: number): Promise<{ sent: number; accepted: number }> {
   let sent = 0
   let accepted = 0
-  let unreceived = 0
   for (let height = above + 1; ; ) {
     const { list } = await ctx.zenon.ledger.getAccountBlocksByHeight(address, height, RPC_MAX_PAGE_SIZE)
     for (const block of list) {
       if (!Buffer.from(block.data).subarray(0, 4).equals(SUBMIT_BATCH)) continue
       sent++
-      const paired = block.pairedAccountBlock
-      const receive = paired === undefined ? null : await ctx.zenon.ledger.getAccountBlockByHash(paired.hash)
-      if (receive === null) {
-        unreceived++
-        continue
-      }
+      const paired = await waitFor(`the receive of ${block.hash.toString()} to be in a momentum`, 300_000, async () =>
+        (await ctx.zenon.ledger.getAccountBlockByHash(block.hash))?.pairedAccountBlock,
+      )
+      const receive = await confirmedBlock(ctx, paired.hash)
       const data = Buffer.from(receive.data)
       if (data.length === 8 && data.readBigUInt64BE() === 1n) accepted++
     }
-    if (list.length < RPC_MAX_PAGE_SIZE) return { sent, accepted, unreceived }
+    if (list.length < RPC_MAX_PAGE_SIZE) return { sent, accepted }
     height += list.length
   }
 }
 
 const SUBMIT_BATCH = Buffer.from(SettlementContract.abi.getSighash("SubmitBatch").slice(2), "hex")
+
+// The block with the hash once a momentum confirms it. The node lists
+// an account chain from its account store, which holds pool blocks no
+// momentum confirms yet, but reads a block by hash from its momentum
+// store only, so a listed block reads null until a momentum confirms
+// it.
+export async function confirmedBlock(ctx: Ctx, hash: Hash): Promise<AccountBlock> {
+  return waitFor(`block ${hash.toString()} to be in a momentum`, 300_000, async () => {
+    const block = await ctx.zenon.ledger.getAccountBlockByHash(hash)
+    return block?.confirmationDetail ? block : undefined
+  })
+}
+
+const PAGE_SIZE = 50
+
+// The sends Settlement made in its receives above the account-chain
+// height, to any address, newest first. The node places each page
+// from the chain's frontier at the time of the read, so every page is
+// listed before any wait for a confirmation lets the chain grow.
+export async function sendsAbove(ctx: Ctx, above: number): Promise<AccountBlock[]> {
+  const receives: Hash[] = []
+  for (let page = 0; ; page++) {
+    const { list, more } = await ctx.zenon.ledger.getAccountBlocksByPage(SETTLEMENT_ADDRESS, page, PAGE_SIZE)
+    for (const block of list) {
+      if (block.height > above && block.blockType === BlockTypeEnum.ContractReceive) receives.push(block.hash)
+    }
+    if (!more || list.length === 0 || list.some((b) => b.height <= above)) break
+  }
+  const found: AccountBlock[] = []
+  for (const hash of receives) found.push(...((await confirmedBlock(ctx, hash)).descendantBlocks ?? []))
+  return found
+}
 
 export function expectStatus(r: ReceiptResult, status: string): void {
   assert.equal(r.receipt.status, status, `receipt status of ${r.sendHash}`)
@@ -467,6 +497,26 @@ export async function executorDown<T>(id: string, how: "stop" | "kill", body: ()
 export const UPDATE_INTERVAL = 30 // the devnet build's UpdateMinNumMomentums
 export const DRAIN_MOMENTA = FEE_EPOCH_MOMENTUMS + 4 * (UPDATE_INTERVAL + 5)
 export const MOMENTUM_MS = 10_000
+
+// Waits for an accepted Settlement Update whose receive acknowledges a
+// momentum at or above height; returns that acknowledged height.
+export async function updateAt(ctx: Ctx, height: number): Promise<number> {
+  const updateData = ctx.zenon.embedded.settlement.update().data
+  const frontier = (await ctx.zenon.ledger.getFrontierMomentum()).height
+  const wait = (Math.max(0, height - frontier) + UPDATE_INTERVAL + 10) * MOMENTUM_MS + 120_000
+  return waitFor(`a Settlement Update acknowledging momentum ${height}`, wait, async () => {
+    const { list } = await ctx.zenon.ledger.getAccountBlocksByPage(SETTLEMENT_ADDRESS, 0, 50)
+    for (const block of list) {
+      if (block.blockType !== BlockTypeEnum.ContractReceive || block.momentumAcknowledged.height < height) continue
+      const data = Buffer.from(block.data)
+      if (data.length !== 8 || data.readBigUInt64BE() !== 1n) continue
+      if (block.pairedAccountBlock !== undefined && Buffer.from(block.pairedAccountBlock.data).equals(Buffer.from(updateData))) {
+        return (await confirmedBlock(ctx, block.hash)).momentumAcknowledged.height
+      }
+    }
+    return undefined
+  })
+}
 
 // Waits until the fee epoch queue is empty.
 export async function drain(ctx: Ctx): Promise<void> {

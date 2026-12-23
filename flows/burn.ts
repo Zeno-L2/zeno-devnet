@@ -15,6 +15,7 @@ import {
   IMMUTABLE_METADATA,
   PLASMA_LIMIT,
   ZNN_ASSET,
+  confirmedBlock,
   deployPayload,
   expectStatus,
   flow,
@@ -107,7 +108,7 @@ flow("burn", async (ctx) => {
   if (message === undefined) throw new Error("the relay template is not a RelayMessage call")
   const burnData = Buffer.from(ctx.zenon.embedded.token.burnToken(ZNN_ZTS, BURN_AMOUNT).data)
   await step(`one accepted relay burned ${BURN_AMOUNT} ZNN on L1`, async () => {
-    const receives = await Promise.all((await relayReceives(ctx, start, message)).map((b) => byHash(ctx, b.hash)))
+    const receives = await Promise.all((await relayReceives(ctx, start, message)).map((b) => confirmedBlock(ctx, b.hash)))
     const accepted = receives.filter((b) => resultOf(b) === 1n)
     assert.equal(accepted.length, 1, `accepted RelayMessage receives of the burn (of ${receives.length})`)
     // The executor decides from a confirmed height, so it can relay a

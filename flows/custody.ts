@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { prepareCall, type ReceiptResult } from "zeno-client"
-import { BlockTypeEnum, SETTLEMENT_ADDRESS, ZNN_ZTS, type AccountBlock } from "znn-typescript-sdk"
+import { SETTLEMENT_ADDRESS, ZNN_ZTS } from "znn-typescript-sdk"
 import { DOMAIN_ID, keyPair } from "../src/devnet.js"
 import { NOTHING_TO_WITHDRAW, assetFlow, expectAttackStatus, expectRefused, releaseSendFailures } from "./attack-lib.js"
 import {
@@ -24,6 +24,7 @@ import {
   relay,
   release,
   send,
+  sendsAbove,
   step,
   track,
   user,
@@ -34,7 +35,6 @@ import {
 const admin = keyPair("admin")
 const recipient = keyPair("recipient").address
 const MAX_CAP = 5_000n * ONE_ZNN
-const PAGE_SIZE = 50
 const COLLECT_ATTEMPTS = 3
 
 function withdrawTx(ctx: Ctx, vault: Vault, amount: bigint) {
@@ -53,22 +53,6 @@ function expectWithdrawn(r: ReceiptResult, amount: bigint): void {
   assert.equal(item.kind, "L1_WITHDRAWAL", "outbox kind")
   assert.equal(item.recipient, recipient.toString(), "outbox recipient")
   assert.equal(item.amount, amount.toString(), "outbox amount")
-}
-
-// The sends Settlement made in its receives above the account-chain
-// height, to any address, newest first.
-async function sendsAbove(ctx: Ctx, above: number): Promise<AccountBlock[]> {
-  const found: AccountBlock[] = []
-  for (let page = 0; ; page++) {
-    const { list, more } = await ctx.zenon.ledger.getAccountBlocksByPage(SETTLEMENT_ADDRESS, page, PAGE_SIZE)
-    for (const block of list) {
-      if (block.height <= above || block.blockType !== BlockTypeEnum.ContractReceive) continue
-      const full = await ctx.zenon.ledger.getAccountBlockByHash(block.hash)
-      if (full === null) throw new Error(`the node holds no block ${block.hash}`)
-      found.push(...(full.descendantBlocks ?? []))
-    }
-    if (!more || list.length === 0 || list.some((b) => b.height <= above)) return found
-  }
 }
 
 async function znnAsset(ctx: Ctx) {
