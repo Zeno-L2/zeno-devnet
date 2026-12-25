@@ -225,8 +225,11 @@ The fee flow first waits for the fee epoch queue to empty, up to about 35 minute
 The executor-replacement flow stops the original executor for about 15 minutes, with executor-b registered for about 10 of them. While executor-b is registered, gateway A on port 35999, and the console with it, reports domain 1 as `SYNCING`; it returns to `OK` once the original executor rebuilds executor-b's batches. On a pass, a failure or the first Ctrl-C the flow restores the original registration, starts the original executor, waits for it to catch up and stops executor-b and gateway-b, which takes up to about 10 minutes. Every flow refuses to start while executor-b runs. After a second Ctrl-C, a kill or a restore failure, run `scripts/devnet.sh config`: it re-registers the original executor, starts it, and stops executor-b and gateway-b. When executor-b halts at its catch-up, its volume holds a batch Settlement did not accept; remove its state with the three commands below, then run the flow again. When the original executor halts rebuilding executor-b's batches, the two builds disagree, which is a defect: `scripts/devnet.sh wipe`, then `up`.
 
 ```sh
-export ZENO_DEVNET_SRC="$PWD/.sources" EXECUTOR_KEY=bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e EXECUTOR_B_KEY=94b472df6365ac1365b4989d7e37961b4a620eb352d57941140d70bcc10c1804
-docker compose -p zeno-devnet -f docker-compose.yml --profile replacement rm -sf executor-b gateway-b
+ZENO_DEVNET_SRC="$PWD/.sources" \
+  EXECUTOR_KEY=bd2b1f4b42334f923064f466ed5590379498585b2dd4e42152db0e5ddbe2023e \
+  EXECUTOR_B_KEY=94b472df6365ac1365b4989d7e37961b4a620eb352d57941140d70bcc10c1804 \
+  EXECUTOR_DEV2_KEY=a4b3e8b6bbecf51a198a646623ef31f44e7a93ef9a7de44f5f1c7c654c240a5e \
+  docker compose -p zeno-devnet -f docker-compose.yml --profile replacement rm -sf executor-b gateway-b
 docker volume rm zeno-devnet_executor-b-data zeno-devnet_gateway-b-data && scripts/devnet.sh config
 ```
 
